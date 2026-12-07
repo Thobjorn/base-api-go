@@ -1,6 +1,8 @@
+default_install_hook_types: [pre-commit, commit-msg]
+
 repos:
   - repo: https://github.com/gitleaks/gitleaks
-    rev: v8.30.1
+    rev: v8.24.2
     hooks:
       # Local commits: scans the staged changes only.
       - id: gitleaks
@@ -12,3 +14,16 @@ repos:
         name: Detect hardcoded secrets (full checkout)
         entry: gitleaks dir --redact --verbose
         stages: [manual]
+
+  - repo: local
+    hooks:
+      # Same rules as .github/workflows/title-check.yml (the PR title becomes the
+      # commit message on main): keep both patterns in sync.
+      # Merge, revert, fixup, squash and amend commits are let through: they never
+      # reach main with squash merge.
+      - id: commit-msg-format
+        name: "Commit message: type(scope): subject, lowercase, no final period, 72 chars max"
+        language: pygrep
+        entry: '\A(?:(?:Merge|Revert|fixup!|squash!|amend!) |(?=[^\n]{1,72}$)(?:feat|fix|chore|docs|refactor|ci|build|security)(?:\([a-z0-9-]+\))?!?: [a-z0-9`][^\n]*[^.\n]$)'
+        args: [--multiline, --negate]
+        stages: [commit-msg]
