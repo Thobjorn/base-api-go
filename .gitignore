@@ -1,2 +1,21 @@
-.idea
+# NixOS
+.direnv/
+result
+result-*
 
+# JetBrains
+.idea/
+
+# File System
+.DS_Store
+Thumbs.db
+
+# Env Files
+.env*
+!.env.example
+!.envrc
+
+# Secrets
+*.pem
+*.key
+kubeconfig*
