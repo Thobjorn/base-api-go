@@ -1,0 +1,36 @@
+name: renovate-check.yml
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-title:
+    name: PR title
+    # A push to main has no pull request title to check.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # The title becomes the commit message on main (squash merge only), so it must
+      # follow the same Conventional Commits rules as the commit-msg hook.
+      - name: Check Conventional Commits format
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|chore|docs|refactor|ci|build|security)(\([a-z0-9-]+\))?!?: [a-z0-9`].*[^.]$'
+          if [[ ! "$TITLE" =~ $pattern ]]; then
+            echo "::error::PR title must be 'type(scope): subject' (Conventional Commits, lowercase subject, no trailing period)."
+            echo "Allowed types: feat, fix, chore, docs, refactor, ci, build, security."
+            echo "Got: $TITLE"
+            exit 1
+          fi
+          if (( ${#TITLE} > 72 )); then
+            echo "::error::PR title is ${#TITLE} characters long, 72 maximum."
+            exit 1
+          fi
