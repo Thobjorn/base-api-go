@@ -1,5 +1,5 @@
 {
-  description = "Quickesst Infra";
+  description = "Base API Go";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   outputs = { self, nixpkgs }:
   let
@@ -19,7 +19,6 @@
       shellHook = ''
         if [ -d .git ]; then
           pre-commit install -f --install-hooks --hook-type pre-commit --hook-type commit-msg > /dev/null
-        fi
         fi
       '';
     };
