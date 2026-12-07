@@ -2,4 +2,13 @@ repos:
   - repo: https://github.com/gitleaks/gitleaks
     rev: v8.24.2
     hooks:
+      # Local commits: scans the staged changes only.
       - id: gitleaks
+        stages: [pre-commit]
+      # CI: same hook and version, but scans the whole checkout instead of the
+      # staged changes (nothing is staged in CI). Run with --hook-stage manual.
+      - id: gitleaks
+        alias: gitleaks-ci
+        name: Detect hardcoded secrets (full checkout)
+        entry: gitleaks dir --redact --verbose
+        stages: [manual]
