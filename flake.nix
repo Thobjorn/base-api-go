@@ -16,7 +16,6 @@
         pkgs.gitleaks
         pkgs.go
         pkgs.golangci-lint
-        pkgs.go-migrate
         pkgs.just
       ];
       shellHook = ''
