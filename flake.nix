@@ -15,6 +15,8 @@
         pkgs.pre-commit
         pkgs.gitleaks
         pkgs.go
+        pkgs.golangci-lint
+        pkgs.just
       ];
       shellHook = ''
         if [ -d .git ]; then
