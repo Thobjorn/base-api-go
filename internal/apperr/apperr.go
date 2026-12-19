@@ -1,8 +1,8 @@
-// Package apperr définit les catégories d'erreurs applicatives.
+// Package apperr defines the application error categories.
 //
-// Les couches métier enveloppent ces sentinelles (fmt.Errorf("...: %w", ErrNotFound))
-// et la couche transport les traduit en codes HTTP via errors.Is / errors.As.
-// Ainsi, le métier ne connaît ni HTTP ni Postgres.
+// Domain layers wrap these sentinels (fmt.Errorf("...: %w", ErrNotFound))
+// and the transport layer maps them to protocol codes with errors.Is / errors.As.
+// The domain thus knows neither the transport nor Postgres.
 package apperr
 
 import (
@@ -11,19 +11,19 @@ import (
 )
 
 var (
-	// ErrNotFound indique qu'une ressource n'existe pas.
+	// ErrNotFound means that a resource does not exist.
 	ErrNotFound = errors.New("not found")
-	// ErrConflict indique un conflit avec l'état courant (unicité, version...).
+	// ErrConflict means a conflict with the current state (uniqueness, version...).
 	ErrConflict = errors.New("conflict")
 )
 
-// FieldError décrit une règle de validation non respectée sur un champ.
+// FieldError describes a validation rule that a field does not satisfy.
 type FieldError struct {
 	Field   string
 	Message string
 }
 
-// ValidationError regroupe les erreurs de validation d'une entrée.
+// ValidationError groups the validation errors of an input.
 type ValidationError struct {
 	Fields []FieldError
 }
@@ -36,13 +36,13 @@ func (e *ValidationError) Error() string {
 	return "validation failed: " + strings.Join(parts, "; ")
 }
 
-// Add enregistre une erreur sur un champ.
+// Add records an error on a field.
 func (e *ValidationError) Add(field, message string) {
 	e.Fields = append(e.Fields, FieldError{Field: field, Message: message})
 }
 
-// OrNil retourne nil s'il n'y a aucune erreur, ce qui permet d'écrire
-// `return v.OrNil()` sans tomber dans le piège de l'interface error non nil.
+// OrNil returns nil when there is no error, so that `return v.OrNil()`
+// does not fall into the non-nil error interface trap.
 func (e *ValidationError) OrNil() error {
 	if e == nil || len(e.Fields) == 0 {
 		return nil

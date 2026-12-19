@@ -51,7 +51,7 @@ func requestID(next http.Handler) http.Handler {
 
 func newRequestID() string {
 	var b [16]byte
-	_, _ = rand.Read(b[:]) // crypto/rand.Read ne retourne jamais d'erreur depuis Go 1.24
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error since Go 1.24
 	return hex.EncodeToString(b[:])
 }
 
@@ -127,7 +127,7 @@ func recoverer(logger *slog.Logger) Middleware {
 				if rv == nil {
 					return
 				}
-				if rv == http.ErrAbortHandler { //nolint:errorlint // sentinelle comparée par valeur, comme net/http
+				if rv == http.ErrAbortHandler { //nolint:errorlint // sentinel compared by value, like net/http does
 					panic(rv)
 				}
 				logger.ErrorContext(r.Context(), "panic recovered",

@@ -22,7 +22,7 @@ type Config struct {
 func NewPool(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 	pcfg, err := pgxpool.ParseConfig(cfg.URL)
 	if err != nil {
-		// pgconn masque le mot de passe dans ses erreurs de parsing.
+		// pgconn redacts the password in its parsing errors.
 		return nil, fmt.Errorf("postgres: parse config: %w", err)
 	}
 	if cfg.MaxConns > 0 {

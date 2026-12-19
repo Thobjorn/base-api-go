@@ -1,4 +1,4 @@
-// Package httpserver encapsule http.Server avec des timeouts sûrs et un arrêt gracieux.
+// Package httpserver wraps http.Server with safe timeouts and graceful shutdown.
 package httpserver
 
 import (
@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Config regroupe les réglages du serveur.
+// Config holds the server settings.
 type Config struct {
 	Addr              string
 	ReadHeaderTimeout time.Duration
@@ -21,15 +21,15 @@ type Config struct {
 	ShutdownTimeout   time.Duration
 }
 
-// Server est un serveur HTTP avec cycle de vie piloté par un context.
+// Server is an HTTP server whose lifecycle is driven by a context.
 type Server struct {
 	srv             *http.Server
 	shutdownTimeout time.Duration
 	logger          *slog.Logger
 }
 
-// New construit le serveur. Les timeouts protègent contre les clients lents
-// (Slowloris) et les connexions qui ne se ferment jamais.
+// New builds the server. The timeouts protect against slow clients
+// (Slowloris) and connections that never close.
 func New(cfg Config, handler http.Handler, logger *slog.Logger) *Server {
 	return &Server{
 		srv: &http.Server{
@@ -46,15 +46,15 @@ func New(cfg Config, handler http.Handler, logger *slog.Logger) *Server {
 	}
 }
 
-// Run démarre le serveur et bloque jusqu'à l'annulation de ctx (SIGTERM...),
-// puis laisse aux requêtes en cours le temps de se terminer.
+// Run starts the server and blocks until ctx is canceled (SIGTERM...),
+// then gives in-flight requests time to complete.
 func (s *Server) Run(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.srv.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", s.srv.Addr, err)
 	}
-	// Les requêtes héritent des valeurs de ctx mais pas de son annulation :
-	// celles en cours peuvent se terminer pendant l'arrêt gracieux.
+	// Requests inherit the values of ctx but not its cancellation: in-flight
+	// requests can complete during the graceful shutdown.
 	s.srv.BaseContext = func(net.Listener) context.Context { return context.WithoutCancel(ctx) }
 
 	errCh := make(chan error, 1)

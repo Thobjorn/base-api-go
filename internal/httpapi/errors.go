@@ -15,9 +15,9 @@ import (
 	"api/internal/apperr"
 )
 
-// ErrorInterceptor traduit les erreurs des services Connect : les handlers
-// renvoient leurs erreurs apperr telles quelles, l'intercepteur les convertit
-// en erreurs Connect. Il récupère aussi les panics des handlers.
+// ErrorInterceptor translates the errors of Connect services: handlers return
+// their apperr errors as is, and the interceptor converts them into Connect
+// errors. It also recovers from handler panics.
 func ErrorInterceptor(logger *slog.Logger) connect.ServerInterceptor {
 	return func(next connect.ServerFunc) connect.ServerFunc {
 		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) (err error) {
@@ -26,7 +26,7 @@ func ErrorInterceptor(logger *slog.Logger) connect.ServerInterceptor {
 				if rv == nil {
 					return
 				}
-				if rv == http.ErrAbortHandler { //nolint:errorlint // sentinelle comparée par valeur, comme net/http
+				if rv == http.ErrAbortHandler { //nolint:errorlint // sentinel compared by value, like net/http does
 					panic(rv)
 				}
 				logger.ErrorContext(ctx, "panic recovered",
@@ -46,13 +46,13 @@ func ErrorInterceptor(logger *slog.Logger) connect.ServerInterceptor {
 	}
 }
 
-// toConnectError convertit une erreur applicative en erreur Connect.
-// Seule une *connect.Error construite localement est sérialisée : toute
-// autre erreur partirait en "unknown" sans message, d'où le repli en internal.
+// toConnectError converts an application error into a Connect error.
+// Only a locally built *connect.Error is serialized: any other error would
+// go out as "unknown" without a message, hence the fallback to internal.
 func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec, err error) error {
-	// Erreur Connect déjà construite par le handler : on la laisse passer.
-	// Une erreur distante (renvoyée par un autre service appelé) ne doit pas
-	// être relayée comme notre propre verdict.
+	// Connect error already built by the handler: let it through.
+	// A remote error (returned by another service we called) must not be
+	// relayed as our own verdict.
 	var cerr *connect.Error
 	if errors.As(err, &cerr) && !cerr.IsRemote() {
 		return cerr
@@ -62,8 +62,8 @@ func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec,
 		return validationError(verr)
 	}
 
-	// TODO : ajouter ici les autres types d'apperr (non trouvé, conflit,
-	// accès refusé…) avec le code Connect correspondant.
+	// TODO: map the other apperr categories (not found, conflict,
+	// permission denied...) to their Connect codes.
 
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -72,7 +72,7 @@ func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec,
 		return connect.NewError(connect.CodeDeadlineExceeded, "deadline exceeded").WithCause(err)
 	}
 
-	// Erreur inattendue : on journalise, on masque le détail.
+	// Unexpected error: log it, hide the details from the client.
 	logger.ErrorContext(ctx, "request failed",
 		slog.String("procedure", spec.Procedure),
 		slog.Any("error", err),
@@ -81,8 +81,8 @@ func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec,
 	return connect.NewError(connect.CodeInternal, "internal error").WithCause(err)
 }
 
-// validationError convertit une erreur de validation métier en
-// invalid_argument, avec le détail standard google.rpc.BadRequest.
+// validationError converts a domain validation error into invalid_argument,
+// with the standard google.rpc.BadRequest detail.
 func validationError(verr *apperr.ValidationError) *connect.Error {
 	cerr := connect.NewError(connect.CodeInvalidArgument, "the request contains invalid fields").
 		WithCause(verr)
@@ -97,13 +97,13 @@ func validationError(verr *apperr.ValidationError) *connect.Error {
 
 	detail, err := connectproto.NewErrorDetail(&errdetails.BadRequest{FieldViolations: violations})
 	if err != nil {
-		// Échec de sérialisation du détail : le code reste correct.
+		// The detail could not be serialized: the code is still correct.
 		return cerr
 	}
 	return cerr.WithDetail(detail)
 }
 
-// asValidation extrait une *apperr.ValidationError de la chaîne d'erreurs.
+// asValidation extracts an *apperr.ValidationError from the error chain.
 func asValidation(err error) (*apperr.ValidationError, bool) {
 	var verr *apperr.ValidationError
 	ok := errors.As(err, &verr)

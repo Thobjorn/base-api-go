@@ -5,7 +5,6 @@
 # ------------------------------------------------------------------------------
 
 set -euo pipefail
-source .env
 
 # ------------------------------------------------------------------------------
 # --------------------------- LOGGING CONFIGURATION ----------------------------
@@ -30,7 +29,7 @@ usage() {
   echo "Usage: $(basename "$0") <env> [direction] [all|N]"
   echo "  env           : 'local', 'staging', 'production', or '<name>' (mapped to 'dev-<name>')"
   echo "  direction     : 'up' (default), 'down'"
-  echo "  all|N         : all (default) or N migrations to apply"
+  echo "  all|N         : up: all (default) or the next N; down: 1 (default), N or all"
   exit 1
 }
 
@@ -39,8 +38,10 @@ usage() {
 # ------------------------------------------------------------------------------
 
 LET_INPUT_ENV=""
-LET_DIRECTION=""
-LET_STEPS="all"
+LET_DIRECTION="up"
+# Empty by default: the justfile recipes apply their own default per direction
+# (all for up, 1 for down).
+LET_STEPS=""
 
 shopt -s extglob
 while [[ $# -gt 0 ]]; do
@@ -61,10 +62,9 @@ while [[ $# -gt 0 ]]; do
         LET_INPUT_ENV="$1"
         shift
       else
-        fail "Unexcepted argument: $1"
-        usage
+        fail "Unexpected argument: $1 (see --help)"
       fi
-    ;;
+      ;;
   esac
 done
 
@@ -83,19 +83,15 @@ LET_JUST_TARGET=""
 # -------------------------------- REQUIREMENTS --------------------------------
 # ------------------------------------------------------------------------------
 
-if ! command -v migrate > /dev/null 2>&1; then
-  fail "'migrate' not found: install go-migrate package. More information https://github.com/golang-migrate/migrate"
-fi
-
 if ! command -v just > /dev/null 2>&1; then
   fail "'just' not found: install justfile package. More information https://github.com/casey/just"
 fi
 
+# ------------------------------------------------------------------------------
+# ------------------------------- MOVING TO REPO ROOT --------------------------
+# ------------------------------------------------------------------------------
 
-# Never printed: the URL contains the database password.
-if [[ -z ${DATABASE_URL:-} ]]; then
-  fail "DATABASE_URL is not set (see .env.example)."
-fi
+cd "$(git rev-parse --show-toplevel)"
 
 # ------------------------------------------------------------------------------
 # --- 1. Compute Target Environment --------------------------------------------
@@ -113,19 +109,33 @@ fi
 
 log "INFO :: [1/2] Target Environment: ${LET_TARGET_ENV} (Direction: ${LET_DIRECTION})"
 
+# .env is a local development file only: every other environment gets its
+# variables from the platform (CI/CD, orchestrator, secret manager).
+if [[ $LET_TARGET_ENV == "local" && -f .env ]]; then
+  set -a
+  source .env
+  set +a
+fi
+
+# Never printed: the URL contains the database password.
+if [[ -z ${DATABASE_URL:-} ]]; then
+  fail "DATABASE_URL is not set (see .env.example)."
+fi
+
 # ------------------------------------------------------------------------------
 # --- 2. Run Migrator ----------------------------------------------------------
 # ------------------------------------------------------------------------------
 
-if [[ $LET_TARGET_ENV == "local" ]]; then
-  log "INFO :: [2/2] Running Local Migration With Direction : ${LET_DIRECTION}"
-
-    case "$LET_DIRECTION" in
-      up) LET_JUST_TARGET="migrate-up" ;;
-      down) LET_JUST_TARGET="migrate-down" ;;
-    esac
-
-    just "$LET_JUST_TARGET" "$LET_MIGRATIONS_DIR" "$LET_STEPS" "$DATABASE_URL"
-    exit 0
+if [[ $LET_TARGET_ENV != "local" ]]; then
+  fail "Migrations for '${LET_TARGET_ENV}' are not supported yet."
 fi
 
+log "INFO :: [2/2] Running Local Migration With Direction : ${LET_DIRECTION}"
+
+case "$LET_DIRECTION" in
+  up) LET_JUST_TARGET="migrate-up" ;;
+  down) LET_JUST_TARGET="migrate-down" ;;
+esac
+
+# Steps are passed only when given, so that the recipe default applies.
+just "$LET_JUST_TARGET" "$LET_MIGRATIONS_DIR" "$DATABASE_URL" ${LET_STEPS:+"$LET_STEPS"}

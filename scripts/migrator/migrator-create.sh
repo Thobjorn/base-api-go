@@ -24,13 +24,6 @@ fail() {
 }
 
 # ------------------------------------------------------------------------------
-# ---------------------------- MIGRATOR CONFIGURATION --------------------------
-# ------------------------------------------------------------------------------
-
-LET_MIGRATIONS_DIR="db/migrations"
-LET_JUST_TARGET=""
-
-# ------------------------------------------------------------------------------
 # ----------------------------------- USAGE ------------------------------------
 # ------------------------------------------------------------------------------
 
@@ -39,18 +32,6 @@ usage() {
   echo "  <migration-name>  snake_case name of the migration (e.g. create_orders)"
   exit 1
 }
-
-# ------------------------------------------------------------------------------
-# -------------------------------- REQUIREMENTS --------------------------------
-# ------------------------------------------------------------------------------
-
-if ! command -v migrate > /dev/null 2>&1; then
-  fail "'migrate' not found: install go-migrate package. More information https://github.com/golang-migrate/migrate"
-fi
-
-if ! command -v just > /dev/null 2>&1; then
-  fail "'just' not found: install justfile package. More information https://github.com/casey/just"
-fi
 
 # ------------------------------------------------------------------------------
 # ----------------------------- ARGUMENTS PARSING ------------------------------
@@ -64,6 +45,14 @@ NAME="$1"
 
 if [[ ! $NAME =~ ^[a-z0-9]+(_[a-z0-9]+)*$ ]]; then
   fail "Invalid migration name '${NAME}': use snake_case (lowercase letters, digits, underscores)."
+fi
+
+# ------------------------------------------------------------------------------
+# -------------------------------- REQUIREMENTS --------------------------------
+# ------------------------------------------------------------------------------
+
+if ! command -v just > /dev/null 2>&1; then
+  fail "'just' not found: install justfile package. More information https://github.com/casey/just"
 fi
 
 # ------------------------------------------------------------------------------
@@ -93,7 +82,9 @@ log "[1/2] Create migration '${NAME}'"
 
 # Timestamped version (UTC), e.g. 20261211222500_create_orders.up.sql:
 # two branches can create migrations without version conflicts.
-#"${MIGRATE[@]}" create -ext sql -dir "$MIGRATIONS_DIR" -format 20060102150405 -tz UTC "$NAME" > /dev/null
-just migrate-create sql "$MIGRATIONS_DIR" "$NAME"
+just migrate-create sql "$MIGRATIONS_DIR" "$NAME" > /dev/null
 
 log "[2/2] Migration created:"
+for file in "${MIGRATIONS_DIR}"/*_"${NAME}".*.sql; do
+  log "  ${file}"
+done
