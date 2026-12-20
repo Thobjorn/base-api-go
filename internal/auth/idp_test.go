@@ -1,0 +1,281 @@
+package auth_test
+
+import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	testClientID     = "api-client"
+	testClientSecret = "api-client-secret"
+	testKeyID        = "test-key"
+)
+
+// identity is the user who signs in at the fake IdP.
+type identity struct {
+	Subject string
+	Email   string
+	Name    string
+}
+
+// fakeIdP is a minimal OIDC provider behaving like a real one on the points
+// the API relies on: discovery, authorization code flow with mandatory PKCE
+// (S256), confidential client authentication, RS256 signed ID tokens and
+// RP-initiated logout. Its fields let a test simulate a faulty or hostile IdP.
+type fakeIdP struct {
+	t   *testing.T
+	srv *httptest.Server
+	key *rsa.PrivateKey
+
+	mu   sync.Mutex
+	user identity
+	// authorizeError makes the authorization endpoint answer with this OAuth
+	// error (e.g. access_denied) instead of a code.
+	authorizeError string
+	// signWith signs ID tokens with another key than the published one.
+	signWith *rsa.PrivateKey
+	// audience overrides the aud claim of ID tokens.
+	audience string
+	// endSessionStatus overrides the status of the end session endpoint.
+	endSessionStatus int
+
+	codes          map[string]pendingCode
+	tokenRequests  int
+	endSessionReqs []url.Values
+}
+
+type pendingCode struct {
+	challenge   string
+	redirectURI string
+}
+
+func newFakeIdP(t *testing.T) *fakeIdP {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &fakeIdP{
+		t:     t,
+		key:   key,
+		user:  identity{Subject: "user-1", Email: "ada@example.com", Name: "Ada Lovelace"},
+		codes: map[string]pendingCode{},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/openid-configuration", p.discovery)
+	mux.HandleFunc("GET /keys", p.keys)
+	mux.HandleFunc("GET /authorize", p.authorize)
+	mux.HandleFunc("POST /token", p.token)
+	mux.HandleFunc("POST /end_session", p.endSession)
+	mux.HandleFunc("GET /logged-out", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	// HTTPS, like any real IdP.
+	p.srv = httptest.NewTLSServer(mux)
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func (p *fakeIdP) issuer() string { return p.srv.URL }
+
+func (p *fakeIdP) set(fn func(p *fakeIdP)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	fn(p)
+}
+
+func (p *fakeIdP) tokenRequestCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.tokenRequests
+}
+
+func (p *fakeIdP) endSessionRequests() []url.Values {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]url.Values(nil), p.endSessionReqs...)
+}
+
+func (p *fakeIdP) discovery(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                                p.issuer(),
+		"authorization_endpoint":                p.issuer() + "/authorize",
+		"token_endpoint":                        p.issuer() + "/token",
+		"jwks_uri":                              p.issuer() + "/keys",
+		"end_session_endpoint":                  p.issuer() + "/end_session",
+		"response_types_supported":              []string{"code"},
+		"subject_types_supported":               []string{"public"},
+		"id_token_signing_alg_values_supported": []string{"RS256"},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
+	})
+}
+
+func (p *fakeIdP) keys(w http.ResponseWriter, _ *http.Request) {
+	pub := p.key.PublicKey
+	writeJSON(w, http.StatusOK, map[string]any{
+		"keys": []map[string]string{{
+			"kty": "RSA",
+			"kid": testKeyID,
+			"use": "sig",
+			"alg": "RS256",
+			"n":   b64(pub.N.Bytes()),
+			"e":   b64(big.NewInt(int64(pub.E)).Bytes()),
+		}},
+	})
+}
+
+// authorize stands for the login page: the user is considered signed in and
+// consents, unless authorizeError is set.
+func (p *fakeIdP) authorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	redirectURI := q.Get("redirect_uri")
+	back, err := url.Parse(redirectURI)
+	if err != nil || redirectURI == "" {
+		http.Error(w, "invalid redirect_uri", http.StatusBadRequest)
+		return
+	}
+	params := url.Values{"state": {q.Get("state")}}
+
+	p.mu.Lock()
+	authorizeError := p.authorizeError
+	p.mu.Unlock()
+
+	switch {
+	case q.Get("client_id") != testClientID || q.Get("response_type") != "code":
+		params.Set("error", "unauthorized_client")
+	case q.Get("code_challenge") == "" || q.Get("code_challenge_method") != "S256":
+		params.Set("error", "invalid_request")
+		params.Set("error_description", "PKCE with S256 is required")
+	case authorizeError != "":
+		params.Set("error", authorizeError)
+		params.Set("error_description", "internal idp detail that must not reach the browser")
+	default:
+		code := b64(randomBytes(p.t, 32))
+		p.mu.Lock()
+		p.codes[code] = pendingCode{challenge: q.Get("code_challenge"), redirectURI: redirectURI}
+		p.mu.Unlock()
+		params.Set("code", code)
+	}
+	back.RawQuery = params.Encode()
+	http.Redirect(w, r, back.String(), http.StatusFound)
+}
+
+func (p *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tokenRequests++
+
+	id, secret, ok := r.BasicAuth()
+	if !ok {
+		id, secret = r.PostForm.Get("client_id"), r.PostForm.Get("client_secret")
+	}
+	if id != testClientID || secret != testClientSecret {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+		return
+	}
+
+	code := r.PostForm.Get("code")
+	pending, found := p.codes[code]
+	delete(p.codes, code) // codes are single use
+	sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+	if r.PostForm.Get("grant_type") != "authorization_code" || !found ||
+		r.PostForm.Get("redirect_uri") != pending.redirectURI || b64(sum[:]) != pending.challenge {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		return
+	}
+
+	audience, signer := testClientID, p.key
+	if p.audience != "" {
+		audience = p.audience
+	}
+	if p.signWith != nil {
+		signer = p.signWith
+	}
+	now := time.Now()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token":  b64(randomBytes(p.t, 32)),
+		"token_type":    "Bearer",
+		"expires_in":    3600,
+		"refresh_token": b64(randomBytes(p.t, 32)),
+		"id_token": signJWT(p.t, signer, map[string]any{
+			"iss":       p.issuer(),
+			"sub":       p.user.Subject,
+			"aud":       audience,
+			"iat":       now.Unix(),
+			"auth_time": now.Unix(),
+			"exp":       now.Add(5 * time.Minute).Unix(),
+			"email":     p.user.Email,
+			"name":      p.user.Name,
+		}),
+	})
+}
+
+// endSession records the logout request and, like Zitadel, redirects to its
+// own logout page.
+func (p *fakeIdP) endSession(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	p.mu.Lock()
+	p.endSessionReqs = append(p.endSessionReqs, r.PostForm)
+	status := p.endSessionStatus
+	p.mu.Unlock()
+
+	if status != 0 {
+		http.Error(w, "unavailable", status)
+		return
+	}
+	http.Redirect(w, r, p.issuer()+"/logged-out", http.StatusFound)
+}
+
+// signJWT builds an RS256 JWS with the standard library only.
+func signJWT(t *testing.T, key *rsa.PrivateKey, claims map[string]any) string {
+	t.Helper()
+	header, err := json.Marshal(map[string]string{"alg": "RS256", "kid": testKeyID, "typ": "JWT"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := b64(header) + "." + b64(payload)
+	digest := sha256.Sum256([]byte(input))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return input + "." + b64(sig)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func randomBytes(t *testing.T, n int) []byte {
+	t.Helper()
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
