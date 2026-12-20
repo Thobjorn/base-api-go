@@ -1,0 +1,335 @@
+package auth_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"api/internal/actor"
+	"api/internal/auth"
+)
+
+// me calls /auth/me as the browser and returns the status and the identity.
+func (h *harness) me(t *testing.T) (int, identity) {
+	t.Helper()
+	resp, err := h.browser.Get(h.api.URL + "/auth/me")
+	if err != nil {
+		t.Fatalf("GET /auth/me: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		ID    string `json:"id"`
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	if resp.StatusCode == http.StatusOK {
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode /auth/me: %v", err)
+		}
+	}
+	return resp.StatusCode, identity{Subject: body.ID, Email: body.Email, Name: body.Name}
+}
+
+func TestLoginOpensASessionForTheSignedInUser(t *testing.T) {
+	h := newHarness(t)
+
+	landed := h.login(t)
+
+	if landed.String() != h.frontend.URL+"/h" {
+		t.Fatalf("landed on %s, want the post-login page without error", landed)
+	}
+	status, who := h.me(t)
+	if status != http.StatusOK {
+		t.Fatalf("GET /auth/me = %d after login, want 200", status)
+	}
+	if who != h.idp.user {
+		t.Errorf("/auth/me = %+v, want %+v", who, h.idp.user)
+	}
+}
+
+func TestSessionCookieIsHTTPSOnlyAndHiddenFromScripts(t *testing.T) {
+	h := newHarness(t)
+	client := h.noRedirect()
+
+	// Follow the flow by hand up to the callback response.
+	next := h.api.URL + "/auth/login"
+	var callback *http.Response
+	for range 5 {
+		resp, err := client.Get(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if strings.HasPrefix(next, h.api.URL+"/auth/callback") {
+			callback = resp
+			break
+		}
+		next = resp.Header.Get("Location")
+	}
+	if callback == nil {
+		t.Fatal("the flow never reached /auth/callback")
+	}
+
+	var session *http.Cookie
+	for _, c := range callback.Cookies() {
+		if c.Name == sessionCookieName {
+			session = c
+		}
+	}
+	if session == nil {
+		t.Fatalf("the callback did not set the %s cookie", sessionCookieName)
+	}
+	if !session.Secure {
+		t.Error("session cookie must be Secure: never sent over plain HTTP")
+	}
+	if session.Domain != "" {
+		t.Errorf("Domain = %q, want none: the cookie stays on the API host", session.Domain)
+	}
+	if !session.HttpOnly {
+		t.Error("session cookie must be HttpOnly")
+	}
+	if session.SameSite != http.SameSiteLaxMode {
+		t.Errorf("SameSite = %v, want Lax", session.SameSite)
+	}
+	if session.Path != "/" {
+		t.Errorf("Path = %q, want /", session.Path)
+	}
+}
+
+func TestLocalDevelopmentWorksOverPlainHTTP(t *testing.T) {
+	h := newHarness(t, inLocalDevelopment())
+
+	landed := h.login(t)
+
+	if landed.String() != h.frontend.URL+"/h" {
+		t.Fatalf("landed on %s, want the post-login page without error", landed)
+	}
+	if status, who := h.me(t); status != http.StatusOK || who != h.idp.user {
+		t.Errorf("GET /auth/me = %d %+v, want 200 %+v", status, who, h.idp.user)
+	}
+	if c := h.sessionCookie(); c == nil || c.Name != "session" {
+		t.Errorf("session cookie = %v, want a cookie named session", c)
+	}
+}
+
+func TestEveryLoginStartsAFreshSession(t *testing.T) {
+	h := newHarness(t)
+	// A value planted before login (session fixation) must not be adopted.
+	h.setSessionCookie("planted-by-an-attacker")
+
+	h.login(t)
+	first := h.sessionCookie()
+	h.login(t)
+	second := h.sessionCookie()
+
+	if first == nil || second == nil {
+		t.Fatal("login did not set a session cookie")
+	}
+	if first.Value == "planted-by-an-attacker" {
+		t.Error("login kept the session identifier planted before it")
+	}
+	if first.Value == second.Value {
+		t.Error("two logins share the same session identifier")
+	}
+}
+
+func TestLoginCancelledAtTheIdPOpensNoSession(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) { p.authorizeError = "access_denied" })
+
+	landed := h.login(t)
+
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want the post-login page with auth_error=1", landed)
+	}
+	if strings.Contains(landed.String(), "internal") {
+		t.Errorf("redirect %s leaks the IdP error description", landed)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+}
+
+func TestCallbackWithForgedStateIsRejectedBeforeAnyCodeExchange(t *testing.T) {
+	h := newHarness(t)
+
+	// An attacker sends the victim to the callback with their own code.
+	resp, err := h.browser.Get(h.api.URL + "/auth/callback?code=attacker-code&state=forged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if !landedWithError(resp.Request.URL) {
+		t.Errorf("landed on %s, want the post-login page with auth_error=1", resp.Request.URL)
+	}
+	if n := h.idp.tokenRequestCount(); n != 0 {
+		t.Errorf("the code was sent to the IdP %d time(s), want 0", n)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+}
+
+func TestIDTokenNotSignedByTheIdPIsRejected(t *testing.T) {
+	h := newHarness(t)
+	other := newFakeIdP(t).key
+	h.idp.set(func(p *fakeIdP) { p.signWith = other })
+
+	landed := h.login(t)
+
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want auth_error=1", landed)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+}
+
+func TestIDTokenIssuedForAnotherApplicationIsRejected(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) { p.audience = "another-client" })
+
+	landed := h.login(t)
+
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want auth_error=1", landed)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+}
+
+func TestLoginFailsCleanlyWhenSessionsCannotBeStored(t *testing.T) {
+	h := newHarness(t, withStore(failingStore{}))
+
+	landed := h.login(t)
+
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want auth_error=1", landed)
+	}
+	if h.sessionCookie() != nil {
+		t.Error("a session cookie was set although no session was stored")
+	}
+	if !strings.Contains(h.logs.String(), `"level":"ERROR"`) {
+		t.Error("the storage failure was not logged as an error")
+	}
+}
+
+func TestMeRequiresAValidSession(t *testing.T) {
+	cases := map[string]func(t *testing.T, h *harness){
+		"no cookie": func(*testing.T, *harness) {},
+		"unknown session": func(_ *testing.T, h *harness) {
+			h.setSessionCookie("does-not-exist")
+		},
+		"expired session": func(t *testing.T, h *harness) {
+			h.setSessionCookie(h.newSession(t, auth.Session{
+				Actor:     actor.Actor{ID: "user-1"},
+				ExpiresAt: time.Now().Add(-time.Minute),
+			}))
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			arrange(t, h)
+			if status, _ := h.me(t); status != http.StatusUnauthorized {
+				t.Errorf("GET /auth/me = %d, want 401", status)
+			}
+		})
+	}
+}
+
+func TestMeFailsClosedWhenTheSessionStoreIsDown(t *testing.T) {
+	h := newHarness(t, withStore(failingStore{}))
+	h.setSessionCookie("any-value")
+
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+	if !strings.Contains(h.logs.String(), `"level":"ERROR"`) {
+		t.Error("the storage failure was not logged as an error")
+	}
+}
+
+func TestLogoutEndsTheSessionHereAndAtTheIdP(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+	stolen := h.sessionCookie()
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Errorf("status = %d, want 303", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != h.idp.issuer()+"/logged-out" {
+		t.Errorf("redirected to %q, want the IdP logout page", loc)
+	}
+	reqs := h.idp.endSessionRequests()
+	if len(reqs) != 1 {
+		t.Fatalf("IdP received %d end session requests, want 1", len(reqs))
+	}
+	if reqs[0].Get("id_token_hint") == "" {
+		t.Error("end session request carries no id_token_hint")
+	}
+	if got := reqs[0].Get("post_logout_redirect_uri"); got != h.frontend.URL+"/bye" {
+		t.Errorf("post_logout_redirect_uri = %q, want the post-logout page", got)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d after logout, want 401", status)
+	}
+	// The session is gone server-side: replaying the old cookie fails.
+	h.setSessionCookie(stolen.Value)
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me with the old cookie = %d, want 401", status)
+	}
+}
+
+func TestLogoutStillWorksWhenTheIdPIsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+	h.idp.set(func(p *fakeIdP) { p.endSessionStatus = http.StatusServiceUnavailable })
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if loc := resp.Header.Get("Location"); loc != h.frontend.URL+"/bye" {
+		t.Errorf("redirected to %q, want the post-logout page", loc)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d after logout, want 401", status)
+	}
+}
+
+func TestLogoutWithoutSessionClearsTheCookieAndRedirects(t *testing.T) {
+	h := newHarness(t)
+	h.setSessionCookie("does-not-exist")
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Errorf("status = %d, want 303", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != h.frontend.URL+"/bye" {
+		t.Errorf("redirected to %q, want the post-logout page", loc)
+	}
+	if h.sessionCookie() != nil {
+		t.Error("the session cookie was not cleared")
+	}
+	if n := len(h.idp.endSessionRequests()); n != 0 {
+		t.Errorf("IdP received %d end session requests, want 0", n)
+	}
+}
