@@ -43,6 +43,11 @@ type Config struct {
 	// session (e.g. "/acme.users.v1.UserService/GetPublicProfile").
 	// Everything else requires a session: deny by default.
 	PublicProcedures []string
+
+	// HTTPClient is used for every call to the IdP (discovery, keys, code
+	// exchange, logout): set it for timeouts, a proxy or a private CA.
+	// Nil means the oidc library default.
+	HTTPClient *http.Client
 }
 
 // Authenticator handles login, callback, logout and actor resolution for
@@ -81,14 +86,18 @@ func New(ctx context.Context, cfg Config, store SessionStore, logger *slog.Logge
 	}
 	cookies := httphelper.NewCookieHandler(cfg.CookieHashKey, cfg.CookieEncryptKey, cookieOpts...)
 
-	relyingParty, err := rp.NewRelyingPartyOIDC(ctx,
-		cfg.Issuer, cfg.ClientID, cfg.ClientSecret, cfg.RedirectURL, cfg.Scopes,
+	rpOpts := []rp.Option{
 		rp.WithCookieHandler(cookies),
 		rp.WithPKCE(cookies),
 		rp.WithSigningAlgsFromDiscovery(),
 		rp.WithErrorHandler(a.onIdPError),
 		rp.WithUnauthorizedHandler(a.onUnauthorized),
-	)
+	}
+	if cfg.HTTPClient != nil {
+		rpOpts = append(rpOpts, rp.WithHTTPClient(cfg.HTTPClient))
+	}
+	relyingParty, err := rp.NewRelyingPartyOIDC(ctx,
+		cfg.Issuer, cfg.ClientID, cfg.ClientSecret, cfg.RedirectURL, cfg.Scopes, rpOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("auth: oidc discovery: %w", err)
 	}
