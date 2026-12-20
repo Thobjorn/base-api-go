@@ -62,10 +62,13 @@ func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec,
 		return validationError(verr)
 	}
 
-	// TODO: map the other apperr categories (not found, conflict,
-	// permission denied...) to their Connect codes.
-
+	// Expected outcomes: a generic message only, the wrapped error may carry
+	// internal details (identifiers, SQL, hosts).
 	switch {
+	case errors.Is(err, apperr.ErrNotFound):
+		return connect.NewError(connect.CodeNotFound, "resource not found").WithCause(err)
+	case errors.Is(err, apperr.ErrConflict):
+		return connect.NewError(connect.CodeAlreadyExists, "resource conflicts with the current state").WithCause(err)
 	case errors.Is(err, context.Canceled):
 		return connect.NewError(connect.CodeCanceled, "request canceled").WithCause(err)
 	case errors.Is(err, context.DeadlineExceeded):
