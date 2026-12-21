@@ -237,6 +237,7 @@ func (a *Authenticator) actorFromHeader(ctx context.Context, h http.Header) (act
 }
 
 func (a *Authenticator) sessionCookie(value string, maxAge int) *http.Cookie {
+	//nolint:gosec // G124: Secure follows AUTH_SECURE_COOKIES, which config forces to true outside development.
 	return &http.Cookie{
 		Name:     a.cookieName,
 		Value:    value,
@@ -248,7 +249,7 @@ func (a *Authenticator) sessionCookie(value string, maxAge int) *http.Cookie {
 	}
 }
 
-// onIdPError handles errors returned by the IdP (user cancelled, access
+// onIdPError handles errors returned by the IdP (user canceled, access
 // denied...). onUnauthorized handles flow failures (invalid state, rejected
 // code exchange...). By default, the library would send the error details to
 // the browser: log them and redirect instead.

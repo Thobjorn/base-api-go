@@ -95,9 +95,9 @@ func mustLoad(t *testing.T) config.Config {
 	return cfg
 }
 
-// mustFail loads the configuration and checks the error names every given
-// variable, so that the operator knows what to fix.
-func mustFail(t *testing.T, names ...string) error {
+// mustFail loads the configuration, checks the error names every given
+// variable, so that the operator knows what to fix, and returns its message.
+func mustFail(t *testing.T, names ...string) string {
 	t.Helper()
 	_, err := config.Load()
 	if err == nil {
@@ -108,7 +108,7 @@ func mustFail(t *testing.T, names ...string) error {
 			t.Errorf("error %q does not name %s", err, name)
 		}
 	}
-	return err
+	return err.Error()
 }
 
 func TestProductionDeploymentLoadsWithSecureDefaults(t *testing.T) {
@@ -202,10 +202,10 @@ func TestInvalidKeysAreRejectedWithoutRevealingThem(t *testing.T) {
 				production(t)
 				t.Setenv(name, value)
 
-				err := mustFail(t, name)
+				msg := mustFail(t, name)
 
-				if strings.Contains(err.Error(), value) {
-					t.Errorf("error %q reveals the key", err)
+				if strings.Contains(msg, value) {
+					t.Errorf("error %q reveals the key", msg)
 				}
 			})
 		}
@@ -327,10 +327,10 @@ func TestEachKeyMustBeDistinct(t *testing.T) {
 			t.Setenv(pair[0], shared)
 			t.Setenv(pair[1], shared)
 
-			err := mustFail(t, pair[0], pair[1])
+			msg := mustFail(t, pair[0], pair[1])
 
-			if strings.Contains(err.Error(), shared) {
-				t.Errorf("error %q reveals the key", err)
+			if strings.Contains(msg, shared) {
+				t.Errorf("error %q reveals the key", msg)
 			}
 		})
 	}
