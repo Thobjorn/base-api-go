@@ -1,0 +1,71 @@
+# golangci-lint v2 configuration.
+# Run locally with: golangci-lint run ./...
+version: "2"
+
+run:
+  # Integration test files are linted too.
+  build-tags:
+    - integration
+
+linters:
+  # standard: errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  enable:
+    # Correctness
+    - bodyclose # HTTP response bodies closed
+    - errorlint # errors compared with errors.Is / errors.As, %w wrapping
+    - forcetypeassert # unchecked type assertions
+    - nilerr # nil returned while an error is in hand
+    - noctx # HTTP requests and SQL calls without context
+    - rowserrcheck # rows.Err() checked
+    - sqlclosecheck # SQL rows and statements closed
+    # Security
+    - gosec
+    # Maintainability
+    - dupl # duplicated blocks
+    - gocognit # cognitive complexity
+    - misspell
+    - nolintlint # every //nolint names its linter and explains why
+    - unconvert # unnecessary conversions
+    - usestdlibvars # http.MethodGet rather than "GET", etc.
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # struct layout: not worth the readability cost
+        - shadow # too noisy with err shadowing
+    gocognit:
+      min-complexity: 20
+    dupl:
+      threshold: 150
+    misspell:
+      locale: US
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+  exclusions:
+    presets:
+      - common-false-positives
+      # Unchecked Close, Flush, fmt.Print... errors: nothing useful to do.
+      - std-error-handling
+    rules:
+      # Tests hold fake credentials, repeat similar arrange blocks, and use
+      # in-memory responses (httptest) whose context and body do not matter.
+      - path: _test\.go
+        linters:
+          - bodyclose
+          - dupl
+          - gocognit
+          - gosec
+          - noctx
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - api
