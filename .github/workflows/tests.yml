@@ -23,8 +23,8 @@ jobs:
         with:
           go-version-file: go.mod
 
-      # Integration test files are vetted here too, so that a compile error
-      # in them fails fast without waiting for the database job.
+      # go vet ./... skips files behind the integration build tag: they are
+      # vetted with the tag too. go test only runs a subset of the vet checks.
       - name: go vet
         run: |
           go vet ./...

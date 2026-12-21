@@ -30,8 +30,15 @@ type Store struct {
 
 var _ auth.SessionStore = (*Store)(nil)
 
+// keySize is the AES-256 key size. aes.NewCipher would also accept 16 and
+// 24 bytes (AES-128, AES-192): refused here.
+const keySize = 32
+
 // New builds the store. key must be 32 bytes (AES-256).
 func New(db *pgxpool.Pool, key []byte) (*Store, error) {
+	if len(key) != keySize {
+		return nil, fmt.Errorf("sessionpg: key must be %d bytes (AES-256), got %d", keySize, len(key))
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("sessionpg: %w", err)
