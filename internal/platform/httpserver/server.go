@@ -49,7 +49,8 @@ func New(cfg Config, handler http.Handler, logger *slog.Logger) *Server {
 // Run starts the server and blocks until ctx is canceled (SIGTERM...),
 // then gives in-flight requests time to complete.
 func (s *Server) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", s.srv.Addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", s.srv.Addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", s.srv.Addr, err)
 	}

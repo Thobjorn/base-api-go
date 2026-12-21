@@ -106,7 +106,7 @@ func (s *Store) DeleteExpired(ctx context.Context) (int64, error) {
 // seal encrypts the session. The identifier hash is used as additional
 // authenticated data: a ciphertext cannot be moved to another row.
 func (s *Store) seal(sess auth.Session, aad []byte) ([]byte, error) {
-	plain, err := json.Marshal(sess)
+	plain, err := json.Marshal(sess) //nolint:gosec // G117: the tokens are encrypted right below, never stored in clear.
 	if err != nil {
 		return nil, err
 	}

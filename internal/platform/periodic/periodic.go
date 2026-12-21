@@ -8,7 +8,7 @@
 //   - each run is bounded by a timeout;
 //   - a failing or panicking run is logged and never stops the task;
 //   - with a Locker, a task runs on a single instance at a time;
-//   - the task stops when its context is cancelled.
+//   - the task stops when its context is canceled.
 package periodic
 
 import (
@@ -27,7 +27,7 @@ type Task struct {
 	Interval time.Duration
 	// Timeout bounds a single run. Zero means Interval.
 	Timeout time.Duration
-	// Run does the work. It must honour ctx cancellation.
+	// Run does the work. It must honor ctx cancellation.
 	Run func(ctx context.Context) error
 }
 
@@ -51,7 +51,7 @@ func NewRunner(logger *slog.Logger, locker Locker) *Runner {
 }
 
 // Run executes the task right away, then every interval, until ctx is
-// cancelled. It blocks: start it in its own goroutine (an errgroup member).
+// canceled. It blocks: start it in its own goroutine (an errgroup member).
 func (r *Runner) Run(ctx context.Context, t Task) {
 	logger := r.logger.With(slog.String("task", t.Name))
 	logger.InfoContext(ctx, "periodic task started", slog.Duration("interval", t.Interval))
@@ -78,7 +78,7 @@ func (r *Runner) runOnce(ctx context.Context, t Task) {
 	logger := r.logger.With(slog.String("task", t.Name))
 
 	// Registered first, so it runs last: the lock is released and the
-	// context cancelled even when the task panics.
+	// context canceled even when the task panics.
 	defer func() {
 		if rv := recover(); rv != nil {
 			logger.ErrorContext(ctx, "periodic task panicked",

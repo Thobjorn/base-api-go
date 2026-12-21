@@ -119,7 +119,7 @@ func newAuthenticator(ctx context.Context, cfg config.Auth, sessions auth.Sessio
 }
 
 // Run starts the HTTP server and the periodic tasks, and blocks until ctx is
-// cancelled or the server fails. Either way, every component is stopped and
+// canceled or the server fails. Either way, every component is stopped and
 // awaited before the database pool is closed.
 func (a *App) Run(ctx context.Context) error {
 	defer a.db.Close()

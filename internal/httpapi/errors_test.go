@@ -26,12 +26,12 @@ const procedure = "/test.v1.TestService/Do"
 const secret = "pq: password authentication failed for user app"
 
 // handlerResult runs a handler behind ErrorInterceptor, as a Connect server
-// would, and returns what the client would receive plus the logs written.
-func handlerResult(ctx context.Context, h connect.ServerFunc) (error, []map[string]any) {
+// would, and returns the logs written plus what the client would receive.
+func handlerResult(ctx context.Context, h connect.ServerFunc) ([]map[string]any, error) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 	err := httpapi.ErrorInterceptor(logger)(h)(ctx, connect.Spec{Procedure: procedure}, nil)
-	return err, parseLogs(&buf)
+	return parseLogs(&buf), err
 }
 
 func returning(err error) connect.ServerFunc {
@@ -72,7 +72,7 @@ func asConnectError(t *testing.T, err error) *connect.Error {
 }
 
 func TestSuccessfulCallIsUntouched(t *testing.T) {
-	err, logs := handlerResult(context.Background(), returning(nil))
+	logs, err := handlerResult(context.Background(), returning(nil))
 	if err != nil {
 		t.Fatalf("err = %v, want nil", err)
 	}
@@ -86,7 +86,7 @@ func TestValidationErrorTellsTheClientWhichFieldsAreInvalid(t *testing.T) {
 	verr.Add("email", "must be a valid email address")
 	verr.Add("name", "must not be empty")
 
-	err, logs := handlerResult(context.Background(), returning(fmt.Errorf("create user: %w", verr)))
+	logs, err := handlerResult(context.Background(), returning(fmt.Errorf("create user: %w", verr)))
 
 	cerr := asConnectError(t, err)
 	if cerr.Code() != connect.CodeInvalidArgument {
@@ -121,7 +121,7 @@ func TestValidationErrorTellsTheClientWhichFieldsAreInvalid(t *testing.T) {
 }
 
 func TestMissingResourceIsReportedAsNotFound(t *testing.T) {
-	err, logs := handlerResult(context.Background(),
+	logs, err := handlerResult(context.Background(),
 		returning(fmt.Errorf("load order 42 from %s: %w", secret, apperr.ErrNotFound)))
 
 	cerr := asConnectError(t, err)
@@ -137,7 +137,7 @@ func TestMissingResourceIsReportedAsNotFound(t *testing.T) {
 }
 
 func TestConflictWithCurrentStateIsReportedAsAlreadyExists(t *testing.T) {
-	err, logs := handlerResult(context.Background(),
+	logs, err := handlerResult(context.Background(),
 		returning(fmt.Errorf("insert user via %s: %w", secret, apperr.ErrConflict)))
 
 	cerr := asConnectError(t, err)
@@ -153,7 +153,7 @@ func TestConflictWithCurrentStateIsReportedAsAlreadyExists(t *testing.T) {
 }
 
 func TestUnexpectedErrorIsHiddenFromTheClientAndLogged(t *testing.T) {
-	err, logs := handlerResult(context.Background(), returning(errors.New(secret)))
+	logs, err := handlerResult(context.Background(), returning(errors.New(secret)))
 
 	cerr := asConnectError(t, err)
 	if cerr.Code() != connect.CodeInternal {
@@ -176,7 +176,7 @@ func TestUnexpectedErrorIsHiddenFromTheClientAndLogged(t *testing.T) {
 }
 
 func TestConnectErrorBuiltByTheHandlerIsKept(t *testing.T) {
-	err, _ := handlerResult(context.Background(),
+	_, err := handlerResult(context.Background(),
 		returning(connect.NewError(connect.CodePermissionDenied, "only the owner can cancel this order")))
 
 	cerr := asConnectError(t, err)
@@ -191,7 +191,7 @@ func TestConnectErrorBuiltByTheHandlerIsKept(t *testing.T) {
 func TestErrorFromAnotherServiceIsNotRelayedAsOurOwn(t *testing.T) {
 	remote := connect.NewError(connect.CodeNotFound, secret).WithRemote()
 
-	err, logs := handlerResult(context.Background(), returning(fmt.Errorf("call billing: %w", remote)))
+	logs, err := handlerResult(context.Background(), returning(fmt.Errorf("call billing: %w", remote)))
 
 	cerr := asConnectError(t, err)
 	if cerr.Code() != connect.CodeInternal {
@@ -206,7 +206,7 @@ func TestErrorFromAnotherServiceIsNotRelayedAsOurOwn(t *testing.T) {
 }
 
 func TestCanceledRequestIsReportedAsCanceled(t *testing.T) {
-	err, logs := handlerResult(context.Background(), returning(fmt.Errorf("query: %w", context.Canceled)))
+	logs, err := handlerResult(context.Background(), returning(fmt.Errorf("query: %w", context.Canceled)))
 
 	if code := connect.CodeOf(err); code != connect.CodeCanceled {
 		t.Errorf("code = %v, want %v", code, connect.CodeCanceled)
@@ -217,7 +217,7 @@ func TestCanceledRequestIsReportedAsCanceled(t *testing.T) {
 }
 
 func TestExpiredDeadlineIsReportedAsDeadlineExceeded(t *testing.T) {
-	err, _ := handlerResult(context.Background(), returning(fmt.Errorf("query: %w", context.DeadlineExceeded)))
+	_, err := handlerResult(context.Background(), returning(fmt.Errorf("query: %w", context.DeadlineExceeded)))
 
 	if code := connect.CodeOf(err); code != connect.CodeDeadlineExceeded {
 		t.Errorf("code = %v, want %v", code, connect.CodeDeadlineExceeded)
@@ -225,7 +225,7 @@ func TestExpiredDeadlineIsReportedAsDeadlineExceeded(t *testing.T) {
 }
 
 func TestPanicInHandlerBecomesInternalErrorAndIsLogged(t *testing.T) {
-	err, logs := handlerResult(context.Background(), func(context.Context, connect.Spec, connect.ServerStream) error {
+	logs, err := handlerResult(context.Background(), func(context.Context, connect.Spec, connect.ServerStream) error {
 		panic(secret)
 	})
 
