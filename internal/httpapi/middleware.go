@@ -149,6 +149,10 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-store")
+		// Browsers ignore HSTS received over plain HTTP (RFC 6797), so it is
+		// harmless in local development. No includeSubDomains: the API does
+		// not know the other services of its domain.
+		h.Set("Strict-Transport-Security", "max-age=31536000")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -198,6 +202,9 @@ func cors(allowedOrigins []string) Middleware {
 			h := w.Header()
 			h.Add("Vary", "Origin")
 			h.Set("Access-Control-Allow-Origin", origin)
+			// The session cookie is sent on cross-origin calls only when
+			// the frontend uses credentials and the server allows them.
+			h.Set("Access-Control-Allow-Credentials", "true")
 			h.Set("Access-Control-Expose-Headers", exposeHeaders)
 
 			if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
