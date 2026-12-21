@@ -180,13 +180,18 @@ func cors(allowedOrigins []string) Middleware {
 		[]string{requestIDHeader},
 	), ", ")
 
+	// "*" allows any origin. The configuration accepts it in development
+	// only: the request origin is reflected, since browsers refuse a literal
+	// "*" on credentialed requests.
+	_, anyOrigin := allowed["*"]
+
 	return func(next http.Handler) http.Handler {
 		if len(allowed) == 0 {
 			return next
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
-			if _, ok := allowed[origin]; !ok {
+			if _, ok := allowed[origin]; !ok && (!anyOrigin || origin == "") {
 				next.ServeHTTP(w, r)
 				return
 			}

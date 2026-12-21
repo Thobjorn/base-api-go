@@ -7,13 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/caarlos0/env/v11"
 )
 
+// EnvDevelopment is the APP_ENV value of local development, the only
+// environment where plain HTTP and insecure cookies are allowed.
+const EnvDevelopment = "development"
+
 // Config is the complete application configuration.
 type Config struct {
+	// development, staging, production or dev-<name>. Every value but
+	// development gets the production rules.
 	Env      string   `env:"APP_ENV" envDefault:"development"`
 	HTTP     HTTP     `envPrefix:"HTTP_"`
 	Database Database `envPrefix:"DATABASE_"`
@@ -32,6 +41,7 @@ type HTTP struct {
 	MaxBodyBytes      int64         `env:"MAX_BODY_BYTES"      envDefault:"1048576"`
 	// Origins allowed for the frontend (CORS), comma-separated.
 	// Empty = CORS disabled (frontend served on the same origin).
+	// * = any origin, development only.
 	CORSAllowedOrigins []string `env:"CORS_ALLOWED_ORIGINS" envSeparator:","`
 }
 
@@ -113,12 +123,62 @@ type Log struct {
 func Load() (Config, error) {
 	cfg, err := env.ParseAs[Config]()
 	if err != nil {
-		return Config{}, fmt.Errorf("config: %w", err)
+		return Config{}, fmt.Errorf("config: %w", nameVariables(err))
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	return cfg, nil
+}
+
+// IsDevelopment reports whether the production rules are relaxed.
+func (c Config) IsDevelopment() bool { return c.Env == EnvDevelopment }
+
+// nameVariables rewrites the parse errors of the env library, which name the
+// Go field (ReadTimeout), so that they name the variable to fix
+// (HTTP_READ_TIMEOUT). The other errors already name it.
+func nameVariables(err error) error {
+	var agg env.AggregateError
+	if !errors.As(err, &agg) {
+		return err
+	}
+	keys := envKeys(reflect.TypeFor[Config](), "")
+	errs := make([]error, 0, len(agg.Errors))
+	for _, e := range agg.Errors {
+		var pe env.ParseError
+		if errors.As(e, &pe) && keys[pe.Name] != "" {
+			e = fmt.Errorf("%s: invalid value: %w", keys[pe.Name], pe.Err)
+		}
+		errs = append(errs, e)
+	}
+	return errors.Join(errs...)
+}
+
+// envKeys maps the Go field names of t to their environment variables. A
+// field name used twice maps to "" (ambiguous): its error is left as is.
+func envKeys(t reflect.Type, prefix string) map[string]string {
+	keys := map[string]string{}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if p, ok := f.Tag.Lookup("envPrefix"); ok && f.Type.Kind() == reflect.Struct {
+			for name, key := range envKeys(f.Type, prefix+p) {
+				addKey(keys, name, key)
+			}
+			continue
+		}
+		if name, _, _ := strings.Cut(f.Tag.Get("env"), ","); name != "" {
+			addKey(keys, f.Name, prefix+name)
+		}
+	}
+	return keys
+}
+
+func addKey(keys map[string]string, field, key string) {
+	if _, dup := keys[field]; dup {
+		keys[field] = ""
+		return
+	}
+	keys[field] = key
 }
 
 func (c Config) validate() error {
@@ -141,5 +201,77 @@ func (c Config) validate() error {
 	if c.Auth.SessionTTL <= 0 {
 		errs = append(errs, errors.New("AUTH_SESSION_TTL must be > 0"))
 	}
+	if !c.IsDevelopment() && !c.Auth.SecureCookies {
+		errs = append(errs, fmt.Errorf("AUTH_SECURE_COOKIES can only be false when APP_ENV=%s", EnvDevelopment))
+	}
+	for _, u := range []struct{ name, value string }{
+		{"AUTH_ISSUER", c.Auth.Issuer},
+		{"AUTH_REDIRECT_URL", c.Auth.RedirectURL},
+		{"AUTH_POST_LOGIN_URL", c.Auth.PostLoginURL},
+		{"AUTH_POST_LOGOUT_URL", c.Auth.PostLogoutURL},
+	} {
+		if err := c.checkURL(u.value); err != nil {
+			errs = append(errs, fmt.Errorf("%s %w", u.name, err))
+		}
+	}
+	errs = append(errs, c.Auth.distinctKeys()...)
+	for _, o := range c.HTTP.CORSAllowedOrigins {
+		if err := c.checkOrigin(o); err != nil {
+			errs = append(errs, fmt.Errorf("HTTP_CORS_ALLOWED_ORIGINS %w", err))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// checkURL requires an absolute http(s) URL, with https outside development.
+func (c Config) checkURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("must be an absolute https URL, got %q", raw)
+	}
+	if u.Scheme != "https" && !c.IsDevelopment() {
+		return fmt.Errorf("must use https outside APP_ENV=%s, got %q", EnvDevelopment, raw)
+	}
+	return nil
+}
+
+// checkOrigin requires an origin exactly as browsers send it:
+// scheme://host[:port], nothing else, and https outside development.
+// In development, "*" allows any origin (e.g. a frontend on a random port).
+func (c Config) checkOrigin(raw string) error {
+	if raw == "*" {
+		if c.IsDevelopment() {
+			return nil
+		}
+		return fmt.Errorf("can only contain * when APP_ENV=%s", EnvDevelopment)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" ||
+		u.Fragment != "" || strings.Contains(u.Host, "*") || u.String() != raw ||
+		(u.Scheme != "https" && u.Scheme != "http") {
+		return fmt.Errorf("must contain exact origins like https://app.example.com, got %q", raw)
+	}
+	if u.Scheme != "https" && !c.IsDevelopment() {
+		return fmt.Errorf("must use https outside APP_ENV=%s, got %q", EnvDevelopment, raw)
+	}
+	return nil
+}
+
+// distinctKeys reports keys reused for another purpose: one leaked key must
+// not compromise the other mechanisms. Values are never included.
+func (a Auth) distinctKeys() []error {
+	keys := []struct{ name, value string }{
+		{"AUTH_COOKIE_HASH_KEY", a.CookieHashKey},
+		{"AUTH_COOKIE_ENCRYPT_KEY", a.CookieEncryptKey},
+		{"AUTH_SESSION_ENCRYPT_KEY", a.SessionEncryptKey},
+	}
+	var errs []error
+	for i := range keys {
+		for j := i + 1; j < len(keys); j++ {
+			if keys[i].value != "" && keys[i].value == keys[j].value {
+				errs = append(errs, fmt.Errorf("%s and %s must be different keys", keys[i].name, keys[j].name))
+			}
+		}
+	}
+	return errs
 }
