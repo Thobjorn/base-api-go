@@ -333,3 +333,129 @@ func TestLogoutWithoutSessionClearsTheCookieAndRedirects(t *testing.T) {
 		t.Errorf("IdP received %d end session requests, want 0", n)
 	}
 }
+
+// --- Audit -----------------------------------------------------------------
+
+func TestLoginIsAudited(t *testing.T) {
+	h := newHarness(t)
+	before := time.Now()
+
+	h.login(t)
+
+	events := h.audit.events()
+	if len(events) != 1 {
+		t.Fatalf("got %d audit events, want 1: %+v", len(events), events)
+	}
+	e := events[0]
+	if e.Type != "auth.login" || e.ActorID != h.idp.user.Subject {
+		t.Errorf("event = %s by %q, want auth.login by %q", e.Type, e.ActorID, h.idp.user.Subject)
+	}
+	if e.IP != "127.0.0.1" {
+		t.Errorf("event IP = %q, want the client address 127.0.0.1", e.IP)
+	}
+	if e.RequestID == "" {
+		t.Error("event has no request ID to correlate it with the logs")
+	}
+	if e.OccurredAt.Before(before) || e.OccurredAt.After(time.Now()) {
+		t.Errorf("event time = %v, want during the login", e.OccurredAt)
+	}
+}
+
+func TestLoginFailsWhenItCannotBeAudited(t *testing.T) {
+	h := newHarness(t)
+	h.audit.setDown(true)
+
+	landed := h.login(t)
+
+	// A login without its audit trace must not exist: no session either.
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want auth_error=1", landed)
+	}
+	if h.sessionCookie() != nil {
+		t.Error("a session cookie was set although the login was not audited")
+	}
+	if n := h.store.count(); n != 0 {
+		t.Errorf("%d session(s) stored although the login was not audited", n)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
+	}
+	if !strings.Contains(h.logs.String(), `"level":"ERROR"`) {
+		t.Error("the audit failure was not logged as an error")
+	}
+}
+
+func TestLogoutIsAudited(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	events := h.audit.events()
+	if len(events) != 2 || events[1].Type != "auth.logout" || events[1].ActorID != h.idp.user.Subject {
+		t.Errorf("audit events = %+v, want auth.login then auth.logout by %q", events, h.idp.user.Subject)
+	}
+}
+
+func TestLogoutIsNeverRecordedWithoutClosingTheSession(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+	cookie := h.sessionCookie()
+	h.audit.setDown(true)
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// No logout event, so the session was not closed either: both happen
+	// together or not at all. The session ends at its expiry.
+	for _, e := range h.audit.events() {
+		if e.Type == "auth.logout" {
+			t.Error("a logout was audited although it failed")
+		}
+	}
+	h.setSessionCookie(cookie.Value)
+	if status, _ := h.me(t); status != http.StatusOK {
+		t.Errorf("GET /auth/me = %d, want the session still open", status)
+	}
+	if !strings.Contains(h.logs.String(), `"level":"ERROR"`) {
+		t.Error("the failed logout was not logged as an error")
+	}
+}
+
+func TestFailedLoginsAreNotAudited(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) { p.authorizeError = "access_denied" })
+	h.login(t)
+	resp, err := h.browser.Get(h.api.URL + "/auth/callback?code=attacker-code&state=forged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	// Failures go to the logs: anyone could fill an immutable audit trail.
+	if events := h.audit.events(); len(events) != 0 {
+		t.Errorf("audit events = %+v, want none", events)
+	}
+}
+
+func TestLogoutWithoutSessionIsNotAudited(t *testing.T) {
+	h := newHarness(t)
+	h.setSessionCookie("does-not-exist")
+
+	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if events := h.audit.events(); len(events) != 0 {
+		t.Errorf("audit events = %+v, want none", events)
+	}
+}

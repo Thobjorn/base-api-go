@@ -52,7 +52,7 @@ func newRPCHarness(t *testing.T, store auth.SessionStore) *rpcHarness {
 		PostLogoutURL:    "https://localhost/bye",
 		PublicProcedures: []string{publicProcedure},
 		HTTPClient:       idp.srv.Client(),
-	}, store, slog.New(slog.DiscardHandler))
+	}, store, (&auditTrail{}).transaction(store), slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("auth.New: %v", err)
 	}

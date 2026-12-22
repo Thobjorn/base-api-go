@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"api/internal/audit"
 	"api/internal/auth"
 	"api/internal/httpapi"
 )
@@ -29,7 +30,8 @@ type harness struct {
 	idp      *fakeIdP
 	api      *httptest.Server
 	frontend *httptest.Server
-	store    auth.SessionStore
+	store    *countingStore
+	audit    *auditTrail
 	logs     *syncBuffer
 	browser  *http.Client
 }
@@ -90,11 +92,12 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 		// Trusts the test certificate of the fake IdP.
 		HTTPClient: idp.srv.Client(),
 	}
-	store := settings.store
+	store := &countingStore{SessionStore: settings.store}
+	trail := &auditTrail{}
 
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
-	authenticator, err := auth.New(context.Background(), cfg, store, logger)
+	authenticator, err := auth.New(context.Background(), cfg, store, trail.transaction(store), logger)
 	if err != nil {
 		t.Fatalf("auth.New: %v", err)
 	}
@@ -120,6 +123,7 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 		api:      api,
 		frontend: frontend,
 		store:    store,
+		audit:    trail,
 		logs:     logs,
 		// All httptest TLS servers share one test certificate: this client
 		// trusts the API, the IdP and the frontend.
@@ -203,6 +207,132 @@ func (failingStore) Get(context.Context, string) (auth.Session, bool, error) {
 	return auth.Session{}, false, errStoreDown
 }
 func (failingStore) Delete(context.Context, string) error { return errStoreDown }
+
+// countingStore keeps track of the sessions really stored, whatever the
+// path that created them.
+type countingStore struct {
+	auth.SessionStore
+	mu   sync.Mutex
+	live map[string]bool
+}
+
+func (c *countingStore) Create(ctx context.Context, s auth.Session) (string, error) {
+	id, err := c.SessionStore.Create(ctx, s)
+	if err == nil {
+		c.mu.Lock()
+		if c.live == nil {
+			c.live = map[string]bool{}
+		}
+		c.live[id] = true
+		c.mu.Unlock()
+	}
+	return id, err
+}
+
+func (c *countingStore) Delete(ctx context.Context, id string) error {
+	err := c.SessionStore.Delete(ctx, id)
+	if err == nil {
+		c.mu.Lock()
+		delete(c.live, id)
+		c.mu.Unlock()
+	}
+	return err
+}
+
+func (c *countingStore) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.live)
+}
+
+// auditTrail stands for the database transaction that holds the session
+// store and the audit log: what a transaction writes is kept only if it
+// succeeds, like a commit.
+type auditTrail struct {
+	mu        sync.Mutex
+	committed []audit.Event
+	down      bool // the audit log is unavailable
+}
+
+var errAuditDown = errors.New("audit log unreachable")
+
+func (a *auditTrail) setDown(down bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.down = down
+}
+
+func (a *auditTrail) events() []audit.Event {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]audit.Event(nil), a.committed...)
+}
+
+func (a *auditTrail) transaction(store auth.SessionStore) auth.Transaction {
+	return func(ctx context.Context, fn func(auth.SessionStore, auth.AuditLog) error) error {
+		tx := &pendingTx{store: store, trail: a}
+		if err := fn(tx, tx); err != nil {
+			tx.rollback(ctx)
+			return err
+		}
+		return tx.commit(ctx)
+	}
+}
+
+// pendingTx is the session store and the audit log of one transaction.
+type pendingTx struct {
+	store   auth.SessionStore
+	trail   *auditTrail
+	created []string
+	deleted []string
+	events  []audit.Event
+}
+
+func (tx *pendingTx) Create(ctx context.Context, s auth.Session) (string, error) {
+	id, err := tx.store.Create(ctx, s)
+	if err == nil {
+		tx.created = append(tx.created, id)
+	}
+	return id, err
+}
+
+func (tx *pendingTx) Get(ctx context.Context, id string) (auth.Session, bool, error) {
+	return tx.store.Get(ctx, id)
+}
+
+func (tx *pendingTx) Delete(_ context.Context, id string) error {
+	tx.deleted = append(tx.deleted, id)
+	return nil
+}
+
+func (tx *pendingTx) Record(_ context.Context, e audit.Event) error {
+	tx.trail.mu.Lock()
+	defer tx.trail.mu.Unlock()
+	if tx.trail.down {
+		return errAuditDown
+	}
+	tx.events = append(tx.events, e)
+	return nil
+}
+
+func (tx *pendingTx) commit(ctx context.Context) error {
+	for _, id := range tx.deleted {
+		if err := tx.store.Delete(ctx, id); err != nil {
+			tx.rollback(ctx)
+			return err
+		}
+	}
+	tx.trail.mu.Lock()
+	defer tx.trail.mu.Unlock()
+	tx.trail.committed = append(tx.trail.committed, tx.events...)
+	return nil
+}
+
+func (tx *pendingTx) rollback(ctx context.Context) {
+	for _, id := range tx.created {
+		_ = tx.store.Delete(ctx, id)
+	}
+}
 
 // syncBuffer collects logs written from server goroutines.
 type syncBuffer struct {

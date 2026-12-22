@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +14,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"api/internal/actor"
+	"api/internal/audit"
 	"api/internal/auth"
 	"api/internal/auth/sessionpg"
+	"api/internal/platform/outbox"
+	"api/internal/platform/postgres"
 	"api/internal/platform/postgres/pgtest"
 )
 
@@ -249,5 +253,92 @@ func TestStoreRequiresAnAES256Key(t *testing.T) {
 		if _, err := sessionpg.New(db, make([]byte, size)); err == nil {
 			t.Errorf("New accepted a %d-byte key, want only 32 bytes", size)
 		}
+	}
+}
+
+// --- Transactions --------------------------------------------------------
+
+// failingLog stands for an audit log that cannot record.
+type failingLog struct{}
+
+var errAuditDown = errors.New("audit log unreachable")
+
+func (failingLog) Record(context.Context, audit.Event) error { return errAuditDown }
+func (f failingLog) WithDB(postgres.DB) audit.Log            { return f }
+
+func countRows(t *testing.T, db *pgxpool.Pool, table string) int {
+	t.Helper()
+	var n int
+	if err := db.QueryRow(context.Background(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestSessionAndAuditEventAreCommittedTogether(t *testing.T) {
+	t.Parallel()
+	db := pgtest.Schema(t)
+	store := newStore(t, db, newKey(t))
+	transaction := store.Transaction(db, audit.NewOutboxLog(outbox.New(db)))
+
+	var id string
+	err := transaction(context.Background(), func(sessions auth.SessionStore, log auth.AuditLog) error {
+		var err error
+		if id, err = sessions.Create(context.Background(), session(time.Hour)); err != nil {
+			return err
+		}
+		return log.Record(context.Background(), audit.Event{Type: "auth.login", OccurredAt: time.Now(), ActorID: "user-1"})
+	})
+
+	if err != nil {
+		t.Fatalf("transaction: %v", err)
+	}
+	if _, ok, err := store.Get(context.Background(), id); !ok || err != nil {
+		t.Errorf("session not committed: ok %v, err %v", ok, err)
+	}
+	if n := countRows(t, db, "outbox"); n != 1 {
+		t.Errorf("outbox holds %d events, want 1", n)
+	}
+}
+
+func TestSessionIsNotCreatedWhenItsAuditEventCannotBeRecorded(t *testing.T) {
+	t.Parallel()
+	db := pgtest.Schema(t)
+	store := newStore(t, db, newKey(t))
+	transaction := store.Transaction(db, failingLog{})
+
+	err := transaction(context.Background(), func(sessions auth.SessionStore, log auth.AuditLog) error {
+		if _, err := sessions.Create(context.Background(), session(time.Hour)); err != nil {
+			return err
+		}
+		return log.Record(context.Background(), audit.Event{Type: "auth.login"})
+	})
+
+	if !errors.Is(err, errAuditDown) {
+		t.Fatalf("transaction error = %v, want the audit failure", err)
+	}
+	if n := countRows(t, db, "auth_sessions"); n != 0 {
+		t.Errorf("auth_sessions holds %d sessions, want 0: a login cannot exist without its audit event", n)
+	}
+}
+
+func TestSessionIsNotDeletedWhenItsAuditEventCannotBeRecorded(t *testing.T) {
+	t.Parallel()
+	db := pgtest.Schema(t)
+	store := newStore(t, db, newKey(t))
+	id := create(t, store, session(time.Hour))
+
+	err := store.Transaction(db, failingLog{})(context.Background(), func(sessions auth.SessionStore, log auth.AuditLog) error {
+		if err := sessions.Delete(context.Background(), id); err != nil {
+			return err
+		}
+		return log.Record(context.Background(), audit.Event{Type: "auth.logout"})
+	})
+
+	if !errors.Is(err, errAuditDown) {
+		t.Fatalf("transaction error = %v, want the audit failure", err)
+	}
+	if _, ok, err := store.Get(context.Background(), id); !ok || err != nil {
+		t.Errorf("session deleted although its logout was not audited: ok %v, err %v", ok, err)
 	}
 }
