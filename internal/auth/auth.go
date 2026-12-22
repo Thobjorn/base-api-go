@@ -115,15 +115,20 @@ func (a *Authenticator) Login() http.Handler {
 }
 
 // Callback checks the state, exchanges the code (server to server, with the
-// verifier and the client secret), verifies the ID token and opens the session.
+// verifier and the client secret), verifies the ID token, reads the profile
+// from userinfo and opens the session.
+//
+// The ID token proves who signed in (sub); the profile comes from userinfo,
+// the reference source: OIDC does not require providers to put it in the ID
+// token. The userinfo sub must match the ID token's, otherwise the login is
+// refused, as it is when userinfo fails: no session with a partial profile.
 func (a *Authenticator) Callback() http.Handler {
-	return rp.CodeExchangeHandler(a.onTokens, a.rp)
+	return rp.CodeExchangeHandler(rp.UserinfoCallback(a.onTokens), a.rp)
 }
 
-func (a *Authenticator) onTokens(w http.ResponseWriter, r *http.Request, tokens *oidc.Tokens[*oidc.IDTokenClaims], _ string, _ rp.RelyingParty) {
-	claims := tokens.IDTokenClaims
+func (a *Authenticator) onTokens(w http.ResponseWriter, r *http.Request, tokens *oidc.Tokens[*oidc.IDTokenClaims], _ string, _ rp.RelyingParty, info *oidc.UserInfo) {
 	s := Session{
-		Actor:        actor.Actor{ID: claims.Subject, Email: claims.Email, Name: claims.Name},
+		Actor:        actor.Actor{ID: tokens.IDTokenClaims.Subject, Email: info.Email, Name: info.Name},
 		IDToken:      tokens.IDToken,
 		AccessToken:  tokens.AccessToken,
 		RefreshToken: tokens.RefreshToken,
