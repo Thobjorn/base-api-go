@@ -41,6 +41,8 @@ type harnessSettings struct {
 	// local runs the API like on a development machine: plain HTTP and
 	// cookies without Secure. The IdP stays on HTTPS.
 	local bool
+	// idp configures the fake IdP before the API discovers it.
+	idp []func(*fakeIdP)
 }
 
 type harnessOption func(*harnessSettings)
@@ -51,6 +53,14 @@ func withStore(s auth.SessionStore) harnessOption {
 
 func inLocalDevelopment() harnessOption {
 	return func(hs *harnessSettings) { hs.local = true }
+}
+
+// withoutEndSession runs against an IdP that publishes no
+// end_session_endpoint (RP-initiated logout is optional in OIDC).
+func withoutEndSession() harnessOption {
+	return func(hs *harnessSettings) {
+		hs.idp = append(hs.idp, func(p *fakeIdP) { p.noEndSession = true })
+	}
 }
 
 func newHarness(t *testing.T, opts ...harnessOption) *harness {
@@ -71,6 +81,10 @@ func newHarness(t *testing.T, opts ...harnessOption) *harness {
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(frontend.Close)
+	idp.set(func(p *fakeIdP) { p.postLogoutRedirectURI = frontend.URL + "/bye" })
+	for _, fn := range settings.idp {
+		idp.set(fn)
+	}
 
 	// Listening first: the redirect URL registered at the IdP needs its
 	// address. Started once the handler is set.

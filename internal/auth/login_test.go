@@ -315,7 +315,52 @@ func TestMeFailsClosedWhenTheSessionStoreIsDown(t *testing.T) {
 	}
 }
 
+// RP-initiated logout goes through the browser: only then does the IdP see
+// its own session cookie and end the right session.
 func TestLogoutEndsTheSessionHereAndAtTheIdP(t *testing.T) {
+	h := newHarness(t)
+	h.login(t)
+	stolen := h.sessionCookie()
+
+	resp, err := h.browser.Post(h.api.URL+"/auth/logout", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+
+	if landed := resp.Request.URL.String(); landed != h.frontend.URL+"/bye" {
+		t.Errorf("landed on %s, want the post-logout page", landed)
+	}
+	reqs := h.idp.endSessionRequests()
+	if len(reqs) != 1 {
+		t.Fatalf("IdP received %d end session requests, want 1", len(reqs))
+	}
+	if !reqs[0].fromBrowser {
+		t.Error("the end session request did not come from the browser: the IdP could not end its session")
+	}
+	params := reqs[0].params
+	if params.Get("id_token_hint") == "" {
+		t.Error("end session request carries no id_token_hint")
+	}
+	if got := params.Get("client_id"); got != testClientID {
+		t.Errorf("client_id = %q, want %q", got, testClientID)
+	}
+	if got := params.Get("post_logout_redirect_uri"); got != h.frontend.URL+"/bye" {
+		t.Errorf("post_logout_redirect_uri = %q, want the post-logout page", got)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d after logout, want 401", status)
+	}
+	// The session is gone server-side: replaying the old cookie fails.
+	h.setSessionCookie(stolen.Value)
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me with the old cookie = %d, want 401", status)
+	}
+}
+
+// The local session is closed before the browser leaves for the IdP: a user
+// who never reaches it (IdP down, tab closed) is still logged out here.
+func TestLocalSessionIsClosedBeforeLeavingForTheIdP(t *testing.T) {
 	h := newHarness(t)
 	h.login(t)
 	stolen := h.sessionCookie()
@@ -329,33 +374,20 @@ func TestLogoutEndsTheSessionHereAndAtTheIdP(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Errorf("status = %d, want 303", resp.StatusCode)
 	}
-	if loc := resp.Header.Get("Location"); loc != h.idp.issuer()+"/logged-out" {
-		t.Errorf("redirected to %q, want the IdP logout page", loc)
+	if loc := resp.Header.Get("Location"); !strings.HasPrefix(loc, h.idp.issuer()+"/end_session?") {
+		t.Errorf("redirected to %q, want the IdP end session endpoint", loc)
 	}
-	reqs := h.idp.endSessionRequests()
-	if len(reqs) != 1 {
-		t.Fatalf("IdP received %d end session requests, want 1", len(reqs))
-	}
-	if reqs[0].Get("id_token_hint") == "" {
-		t.Error("end session request carries no id_token_hint")
-	}
-	if got := reqs[0].Get("post_logout_redirect_uri"); got != h.frontend.URL+"/bye" {
-		t.Errorf("post_logout_redirect_uri = %q, want the post-logout page", got)
-	}
-	if status, _ := h.me(t); status != http.StatusUnauthorized {
-		t.Errorf("GET /auth/me = %d after logout, want 401", status)
-	}
-	// The session is gone server-side: replaying the old cookie fails.
 	h.setSessionCookie(stolen.Value)
 	if status, _ := h.me(t); status != http.StatusUnauthorized {
-		t.Errorf("GET /auth/me with the old cookie = %d, want 401", status)
+		t.Errorf("GET /auth/me = %d before reaching the IdP, want 401", status)
 	}
 }
 
-func TestLogoutStillWorksWhenTheIdPIsUnavailable(t *testing.T) {
-	h := newHarness(t)
+// RP-initiated logout is optional in OIDC: without it, logging out is a
+// normal case that goes straight to the post-logout page.
+func TestLogoutWithoutEndSessionEndpointGoesToThePostLogoutPage(t *testing.T) {
+	h := newHarness(t, withoutEndSession())
 	h.login(t)
-	h.idp.set(func(p *fakeIdP) { p.endSessionStatus = http.StatusServiceUnavailable })
 
 	resp, err := h.noRedirect().Post(h.api.URL+"/auth/logout", "", nil)
 	if err != nil {
@@ -365,6 +397,10 @@ func TestLogoutStillWorksWhenTheIdPIsUnavailable(t *testing.T) {
 
 	if loc := resp.Header.Get("Location"); loc != h.frontend.URL+"/bye" {
 		t.Errorf("redirected to %q, want the post-logout page", loc)
+	}
+	// Checked before /auth/me, whose 401 is logged as a warning.
+	if logs := h.logs.String(); strings.Contains(logs, `"level":"WARN"`) || strings.Contains(logs, `"level":"ERROR"`) {
+		t.Errorf("a normal logout logged a warning or an error:\n%s", logs)
 	}
 	if status, _ := h.me(t); status != http.StatusUnauthorized {
 		t.Errorf("GET /auth/me = %d after logout, want 401", status)

@@ -157,7 +157,10 @@ func (a *Authenticator) onTokens(w http.ResponseWriter, r *http.Request, tokens 
 	http.Redirect(w, r, a.cfg.PostLoginURL, http.StatusFound)
 }
 
-// Logout closes the local session, then redirects to the IdP's logout.
+// Logout closes the local session, then sends the browser to the IdP's end
+// session endpoint (OIDC RP-Initiated Logout) so that the IdP sees its own
+// session cookie and ends it, and comes back to PostLogoutURL. Without that
+// endpoint (it is optional in OIDC), the browser goes to PostLogoutURL.
 // Must be called through a navigation (form POST), not fetch.
 func (a *Authenticator) Logout() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -168,18 +171,37 @@ func (a *Authenticator) Logout() http.Handler {
 				a.logger.ErrorContext(r.Context(), "session lookup failed", slog.Any("error", err))
 			}
 			if found {
-				u, err := rp.EndSession(r.Context(), a.rp, s.IDToken, a.cfg.PostLogoutURL, "", "", nil)
-				if err != nil {
-					a.logger.WarnContext(r.Context(), "idp end session failed", slog.Any("error", err))
-				} else if u != nil {
-					target = u.String()
-				}
+				// Closed first: a browser that never reaches the IdP is
+				// still logged out here.
 				a.closeSession(r, c.Value, s.Actor.ID)
+				if u, ok := a.endSessionURL(s.IDToken); ok {
+					target = u
+				}
 			}
 		}
 		http.SetCookie(w, a.sessionCookie("", -1))
 		http.Redirect(w, r, target, http.StatusSeeOther)
 	})
+}
+
+// endSessionURL builds the RP-Initiated Logout request to the IdP, or
+// reports false when the IdP publishes no end session endpoint.
+func (a *Authenticator) endSessionURL(idToken string) (string, bool) {
+	endpoint := a.rp.GetEndSessionEndpoint()
+	if endpoint == "" {
+		return "", false
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		a.logger.Error("invalid end session endpoint in the IdP discovery", slog.String("endpoint", endpoint))
+		return "", false
+	}
+	q := u.Query()
+	q.Set("id_token_hint", idToken)
+	q.Set("client_id", a.cfg.ClientID)
+	q.Set("post_logout_redirect_uri", a.cfg.PostLogoutURL)
+	u.RawQuery = q.Encode()
+	return u.String(), true
 }
 
 // closeSession deletes the session and records the logout together. On

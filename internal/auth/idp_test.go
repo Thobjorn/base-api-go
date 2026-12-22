@@ -33,7 +33,8 @@ type identity struct {
 // fakeIdP is a minimal OIDC provider behaving like a real one on the points
 // the API relies on: discovery, authorization code flow with mandatory PKCE
 // (S256), confidential client authentication, RS256 signed ID tokens, a
-// userinfo endpoint protected by the access token, and RP-initiated logout.
+// userinfo endpoint protected by the access token, and RP-initiated logout
+// through the browser.
 // Like many providers (Zitadel's default included), it serves the profile
 // through userinfo only: ID tokens carry no profile claims. Its fields let a
 // test simulate a faulty or hostile IdP.
@@ -51,8 +52,10 @@ type fakeIdP struct {
 	signWith *rsa.PrivateKey
 	// audience overrides the aud claim of ID tokens.
 	audience string
-	// endSessionStatus overrides the status of the end session endpoint.
-	endSessionStatus int
+	// noEndSession hides the end session endpoint from the discovery.
+	noEndSession bool
+	// postLogoutRedirectURI is the post-logout page registered for the API.
+	postLogoutRedirectURI string
 	// idTokenProfile adds these profile claims to ID tokens, as providers
 	// configured to copy them there do.
 	idTokenProfile *identity
@@ -63,9 +66,22 @@ type fakeIdP struct {
 
 	codes          map[string]pendingCode
 	accessTokens   map[string]bool
+	sessions       map[string]bool
 	tokenRequests  int
-	endSessionReqs []url.Values
+	endSessionReqs []endSessionRequest
 }
+
+// endSessionRequest is a logout request received by the IdP.
+type endSessionRequest struct {
+	params url.Values
+	// fromBrowser is true when the request carried the IdP's own session
+	// cookie: the user's browser came, not a server on its behalf.
+	fromBrowser bool
+}
+
+// idpSessionCookie is the IdP's own login session, set on its domain at the
+// authorization step.
+const idpSessionCookie = "idp_sso"
 
 type pendingCode struct {
 	challenge   string
@@ -84,6 +100,7 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 		user:         identity{Subject: "user-1", Email: "ada@example.com", Name: "Ada Lovelace"},
 		codes:        map[string]pendingCode{},
 		accessTokens: map[string]bool{},
+		sessions:     map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", p.discovery)
@@ -91,6 +108,8 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 	mux.HandleFunc("GET /authorize", p.authorize)
 	mux.HandleFunc("POST /token", p.token)
 	mux.HandleFunc("GET /userinfo", p.userinfo)
+	// OPs must accept GET and POST at the logout endpoint.
+	mux.HandleFunc("GET /end_session", p.endSession)
 	mux.HandleFunc("POST /end_session", p.endSession)
 	mux.HandleFunc("GET /logged-out", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	// HTTPS, like any real IdP.
@@ -113,26 +132,33 @@ func (p *fakeIdP) tokenRequestCount() int {
 	return p.tokenRequests
 }
 
-func (p *fakeIdP) endSessionRequests() []url.Values {
+func (p *fakeIdP) endSessionRequests() []endSessionRequest {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return append([]url.Values(nil), p.endSessionReqs...)
+	return append([]endSessionRequest(nil), p.endSessionReqs...)
 }
 
 func (p *fakeIdP) discovery(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	p.mu.Lock()
+	noEndSession := p.noEndSession
+	p.mu.Unlock()
+
+	doc := map[string]any{
 		"issuer":                                p.issuer(),
 		"authorization_endpoint":                p.issuer() + "/authorize",
 		"token_endpoint":                        p.issuer() + "/token",
 		"jwks_uri":                              p.issuer() + "/keys",
 		"userinfo_endpoint":                     p.issuer() + "/userinfo",
-		"end_session_endpoint":                  p.issuer() + "/end_session",
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
-	})
+	}
+	if !noEndSession {
+		doc["end_session_endpoint"] = p.issuer() + "/end_session"
+	}
+	writeJSON(w, http.StatusOK, doc)
 }
 
 func (p *fakeIdP) keys(w http.ResponseWriter, _ *http.Request) {
@@ -176,9 +202,12 @@ func (p *fakeIdP) authorize(w http.ResponseWriter, r *http.Request) {
 		params.Set("error_description", "internal idp detail that must not reach the browser")
 	default:
 		code := b64(randomBytes(p.t, 32))
+		sso := b64(randomBytes(p.t, 32))
 		p.mu.Lock()
 		p.codes[code] = pendingCode{challenge: q.Get("code_challenge"), redirectURI: redirectURI}
+		p.sessions[sso] = true
 		p.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: idpSessionCookie, Value: sso, Path: "/", Secure: true, HttpOnly: true})
 		params.Set("code", code)
 	}
 	back.RawQuery = params.Encode()
@@ -271,23 +300,30 @@ func (p *fakeIdP) userinfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// endSession records the logout request and, like Zitadel, redirects to its
-// own logout page.
+// endSession records the logout request, ends the IdP session of the
+// browser, then redirects to the registered post-logout page, or to its own
+// logout page for an unregistered one.
 func (p *fakeIdP) endSession(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return
 	}
 	p.mu.Lock()
-	p.endSessionReqs = append(p.endSessionReqs, r.PostForm)
-	status := p.endSessionStatus
+	req := endSessionRequest{params: r.Form}
+	if c, err := r.Cookie(idpSessionCookie); err == nil && p.sessions[c.Value] {
+		req.fromBrowser = true
+		delete(p.sessions, c.Value)
+	}
+	p.endSessionReqs = append(p.endSessionReqs, req)
+	registered := p.postLogoutRedirectURI
 	p.mu.Unlock()
 
-	if status != 0 {
-		http.Error(w, "unavailable", status)
-		return
+	http.SetCookie(w, &http.Cookie{Name: idpSessionCookie, Value: "", Path: "/", MaxAge: -1, Secure: true, HttpOnly: true})
+	target := p.issuer() + "/logged-out"
+	if back := r.Form.Get("post_logout_redirect_uri"); back != "" && back == registered {
+		target = back
 	}
-	http.Redirect(w, r, p.issuer()+"/logged-out", http.StatusFound)
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 // signJWT builds an RS256 JWS with the standard library only.
