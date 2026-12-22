@@ -56,18 +56,21 @@ type Authenticator struct {
 	cfg        Config
 	rp         rp.RelyingParty
 	store      SessionStore
+	tx         Transaction
 	logger     *slog.Logger
 	public     map[string]struct{}
 	cookieName string
 }
 
 // New queries the IdP's OIDC discovery endpoint: the application does not
-// start if the IdP is unreachable. The oidc library logs through the global
+// start if the IdP is unreachable. store reads sessions; tx writes them
+// together with their audit events. The oidc library logs through the global
 // slog default, set in main.
-func New(ctx context.Context, cfg Config, store SessionStore, logger *slog.Logger) (*Authenticator, error) {
+func New(ctx context.Context, cfg Config, store SessionStore, tx Transaction, logger *slog.Logger) (*Authenticator, error) {
 	a := &Authenticator{
 		cfg:        cfg,
 		store:      store,
+		tx:         tx,
 		logger:     logger,
 		public:     make(map[string]struct{}, len(cfg.PublicProcedures)),
 		cookieName: "session",
@@ -126,10 +129,22 @@ func (a *Authenticator) onTokens(w http.ResponseWriter, r *http.Request, tokens 
 		RefreshToken: tokens.RefreshToken,
 		ExpiresAt:    time.Now().Add(a.cfg.SessionTTL),
 	}
-	// A new identifier on every login: no session fixation.
-	id, err := a.store.Create(r.Context(), s)
+	// The session and its audit event are committed together: a login
+	// never exists without both. A new identifier on every login: no
+	// session fixation.
+	var id string
+	err := a.tx(r.Context(), func(sessions SessionStore, log AuditLog) error {
+		var err error
+		if id, err = sessions.Create(r.Context(), s); err != nil {
+			return fmt.Errorf("create session: %w", err)
+		}
+		if err := log.Record(r.Context(), newEvent(r, EventLogin, s.Actor.ID)); err != nil {
+			return fmt.Errorf("audit login: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		a.logger.ErrorContext(r.Context(), "session creation failed", slog.Any("error", err))
+		a.logger.ErrorContext(r.Context(), "login failed", slog.Any("error", err))
 		a.redirectWithError(w, r)
 		return
 	}
@@ -144,19 +159,40 @@ func (a *Authenticator) Logout() http.Handler {
 		target := a.cfg.PostLogoutURL
 		if c, err := r.Cookie(a.cookieName); err == nil {
 			s, found, err := a.store.Get(r.Context(), c.Value)
-			if err == nil && found {
+			if err != nil {
+				a.logger.ErrorContext(r.Context(), "session lookup failed", slog.Any("error", err))
+			}
+			if found {
 				u, err := rp.EndSession(r.Context(), a.rp, s.IDToken, a.cfg.PostLogoutURL, "", "", nil)
 				if err != nil {
 					a.logger.WarnContext(r.Context(), "idp end session failed", slog.Any("error", err))
 				} else if u != nil {
 					target = u.String()
 				}
+				a.closeSession(r, c.Value, s.Actor.ID)
 			}
-			_ = a.store.Delete(r.Context(), c.Value)
 		}
 		http.SetCookie(w, a.sessionCookie("", -1))
 		http.Redirect(w, r, target, http.StatusSeeOther)
 	})
+}
+
+// closeSession deletes the session and records the logout together. On
+// failure neither happens: the session ends at its expiry, and the error is
+// logged. The browser cookie is cleared anyway.
+func (a *Authenticator) closeSession(r *http.Request, id, actorID string) {
+	err := a.tx(r.Context(), func(sessions SessionStore, log AuditLog) error {
+		if err := sessions.Delete(r.Context(), id); err != nil {
+			return fmt.Errorf("delete session: %w", err)
+		}
+		if err := log.Record(r.Context(), newEvent(r, EventLogout, actorID)); err != nil {
+			return fmt.Errorf("audit logout: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		a.logger.ErrorContext(r.Context(), "logout failed", slog.Any("error", err))
+	}
 }
 
 // Interceptor puts the actor in the context of Connect calls and rejects

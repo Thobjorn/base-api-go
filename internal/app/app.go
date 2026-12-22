@@ -11,12 +11,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
+	"api/internal/audit"
 	"api/internal/auth"
 	"api/internal/auth/sessionpg"
 	"api/internal/config"
 	"api/internal/httpapi"
 	"api/internal/jobs"
 	"api/internal/platform/httpserver"
+	"api/internal/platform/outbox"
 	"api/internal/platform/periodic"
 	"api/internal/platform/postgres"
 )
@@ -63,8 +65,15 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		return nil, fmt.Errorf("init sessions: %w", err)
 	}
 
+	// Audit trail: events go to the outbox in the transaction of the action
+	// they trace, or nowhere when the audit is disabled.
+	auditLog := audit.Discard
+	if cfg.Audit.Enabled {
+		auditLog = audit.NewOutboxLog(outbox.New(db))
+	}
+
 	// Inbound adapters (authentication, HTTP)
-	authenticator, err := newAuthenticator(ctx, cfg.Auth, sessions, logger)
+	authenticator, err := newAuthenticator(ctx, cfg.Auth, sessions, sessions.Transaction(db, auditLog), logger)
 	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("init auth: %w", err)
@@ -76,6 +85,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		Auth:               authenticator,
 		MaxBodyBytes:       cfg.HTTP.MaxBodyBytes,
 		CORSAllowedOrigins: cfg.HTTP.CORSAllowedOrigins,
+		TrustedProxies:     cfg.HTTP.TrustedProxies(),
 	})
 
 	server := httpserver.New(httpserver.Config{
@@ -98,7 +108,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 }
 
 // newAuthenticator builds the OIDC adapter on top of the given session store.
-func newAuthenticator(ctx context.Context, cfg config.Auth, sessions auth.SessionStore, logger *slog.Logger) (*auth.Authenticator, error) {
+func newAuthenticator(ctx context.Context, cfg config.Auth, sessions auth.SessionStore, tx auth.Transaction, logger *slog.Logger) (*auth.Authenticator, error) {
 	hashKey, encryptKey, err := cfg.CookieKeys()
 	if err != nil {
 		return nil, err
@@ -115,7 +125,7 @@ func newAuthenticator(ctx context.Context, cfg config.Auth, sessions auth.Sessio
 		SessionTTL:       cfg.SessionTTL,
 		PostLoginURL:     cfg.PostLoginURL,
 		PostLogoutURL:    cfg.PostLogoutURL,
-	}, sessions, logger)
+	}, sessions, tx, logger)
 }
 
 // Run starts the HTTP server and the periodic tasks, and blocks until ctx is
