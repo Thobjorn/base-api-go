@@ -18,6 +18,7 @@ import (
 	"api/internal/httpapi"
 	"api/internal/jobs"
 	"api/internal/platform/httpserver"
+	"api/internal/platform/messaging"
 	"api/internal/platform/outbox"
 	"api/internal/platform/periodic"
 	"api/internal/platform/postgres"
@@ -26,13 +27,22 @@ import (
 // sessionCleanupInterval is how often expired sessions are deleted.
 const sessionCleanupInterval = 15 * time.Minute
 
+// Outbox relay pace: a message reaches the broker within a few seconds; a
+// message taken by a run that failed is retried after redispatchAfter.
+var outboxRelay = jobs.OutboxRelayConfig{
+	Interval:        5 * time.Second,
+	BatchSize:       500,
+	RedispatchAfter: 5 * time.Minute,
+}
+
 // App groups the long-lived components.
 type App struct {
-	logger *slog.Logger
-	db     *pgxpool.Pool
-	server *httpserver.Server
-	runner *periodic.Runner
-	tasks  []periodic.Task
+	logger    *slog.Logger
+	db        *pgxpool.Pool
+	publisher *messaging.Publisher // nil without broker
+	server    *httpserver.Server
+	runner    *periodic.Runner
+	tasks     []periodic.Task
 }
 
 // New builds the dependency graph:
@@ -104,7 +114,25 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 		jobs.SessionCleanup(sessions, sessionCleanupInterval, logger),
 	}
 
-	return &App{logger: logger, db: db, server: server, runner: runner, tasks: tasks}, nil
+	// Message broker: the relay publishes the outbox. The publisher connects
+	// on first use, so the API starts even when the broker is down.
+	var publisher *messaging.Publisher
+	if cfg.Messaging.Enabled() {
+		publisher = messaging.NewPublisher(cfg.Messaging.URL, topology(cfg), logger)
+		tasks = append(tasks, jobs.OutboxRelay(outbox.New(db), publisher, outboxRelay, logger))
+	}
+
+	return &App{logger: logger, db: db, publisher: publisher, server: server, runner: runner, tasks: tasks}, nil
+}
+
+// topology declares the queues of the enabled services, so that no message
+// is lost while their consumer is not running yet.
+func topology(cfg config.Config) messaging.Topology {
+	t := messaging.Topology{Exchange: cfg.Messaging.Exchange}
+	if cfg.Audit.Enabled {
+		t.Queues = append(t.Queues, messaging.Queue{Name: audit.Queue, Bindings: []string{audit.Topic}})
+	}
+	return t
 }
 
 // newAuthenticator builds the OIDC adapter on top of the given session store.
@@ -133,6 +161,9 @@ func newAuthenticator(ctx context.Context, cfg config.Auth, sessions auth.Sessio
 // awaited before the database pool is closed.
 func (a *App) Run(ctx context.Context) error {
 	defer a.db.Close()
+	if a.publisher != nil {
+		defer func() { _ = a.publisher.Close() }()
+	}
 
 	// The group cancels gctx as soon as one member returns an error, so a
 	// server that cannot start also stops the periodic tasks.

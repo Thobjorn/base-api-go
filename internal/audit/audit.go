@@ -16,8 +16,12 @@ import (
 	"api/internal/platform/postgres"
 )
 
-// Topic is the outbox topic of audit events.
-const Topic = "audit.event"
+const (
+	// Topic is the outbox topic (routing key) of audit events.
+	Topic = "audit.event"
+	// Queue is the broker queue the audit consumer reads.
+	Queue = "audit.events"
+)
 
 // Event is one audited fact.
 type Event struct {
