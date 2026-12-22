@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,8 +32,11 @@ type identity struct {
 
 // fakeIdP is a minimal OIDC provider behaving like a real one on the points
 // the API relies on: discovery, authorization code flow with mandatory PKCE
-// (S256), confidential client authentication, RS256 signed ID tokens and
-// RP-initiated logout. Its fields let a test simulate a faulty or hostile IdP.
+// (S256), confidential client authentication, RS256 signed ID tokens, a
+// userinfo endpoint protected by the access token, and RP-initiated logout.
+// Like many providers (Zitadel's default included), it serves the profile
+// through userinfo only: ID tokens carry no profile claims. Its fields let a
+// test simulate a faulty or hostile IdP.
 type fakeIdP struct {
 	t   *testing.T
 	srv *httptest.Server
@@ -49,8 +53,16 @@ type fakeIdP struct {
 	audience string
 	// endSessionStatus overrides the status of the end session endpoint.
 	endSessionStatus int
+	// idTokenProfile adds these profile claims to ID tokens, as providers
+	// configured to copy them there do.
+	idTokenProfile *identity
+	// userinfoSubject overrides the sub claim returned by userinfo.
+	userinfoSubject string
+	// userinfoStatus makes the userinfo endpoint fail with this status.
+	userinfoStatus int
 
 	codes          map[string]pendingCode
+	accessTokens   map[string]bool
 	tokenRequests  int
 	endSessionReqs []url.Values
 }
@@ -67,16 +79,18 @@ func newFakeIdP(t *testing.T) *fakeIdP {
 		t.Fatal(err)
 	}
 	p := &fakeIdP{
-		t:     t,
-		key:   key,
-		user:  identity{Subject: "user-1", Email: "ada@example.com", Name: "Ada Lovelace"},
-		codes: map[string]pendingCode{},
+		t:            t,
+		key:          key,
+		user:         identity{Subject: "user-1", Email: "ada@example.com", Name: "Ada Lovelace"},
+		codes:        map[string]pendingCode{},
+		accessTokens: map[string]bool{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /.well-known/openid-configuration", p.discovery)
 	mux.HandleFunc("GET /keys", p.keys)
 	mux.HandleFunc("GET /authorize", p.authorize)
 	mux.HandleFunc("POST /token", p.token)
+	mux.HandleFunc("GET /userinfo", p.userinfo)
 	mux.HandleFunc("POST /end_session", p.endSession)
 	mux.HandleFunc("GET /logged-out", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	// HTTPS, like any real IdP.
@@ -111,6 +125,7 @@ func (p *fakeIdP) discovery(w http.ResponseWriter, _ *http.Request) {
 		"authorization_endpoint":                p.issuer() + "/authorize",
 		"token_endpoint":                        p.issuer() + "/token",
 		"jwks_uri":                              p.issuer() + "/keys",
+		"userinfo_endpoint":                     p.issuer() + "/userinfo",
 		"end_session_endpoint":                  p.issuer() + "/end_session",
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
@@ -206,21 +221,53 @@ func (p *fakeIdP) token(w http.ResponseWriter, r *http.Request) {
 		signer = p.signWith
 	}
 	now := time.Now()
+	claims := map[string]any{
+		"iss":       p.issuer(),
+		"sub":       p.user.Subject,
+		"aud":       audience,
+		"iat":       now.Unix(),
+		"auth_time": now.Unix(),
+		"exp":       now.Add(5 * time.Minute).Unix(),
+	}
+	if p.idTokenProfile != nil {
+		claims["email"] = p.idTokenProfile.Email
+		claims["name"] = p.idTokenProfile.Name
+	}
+	accessToken := b64(randomBytes(p.t, 32))
+	p.accessTokens[accessToken] = true
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token":  b64(randomBytes(p.t, 32)),
+		"access_token":  accessToken,
 		"token_type":    "Bearer",
 		"expires_in":    3600,
 		"refresh_token": b64(randomBytes(p.t, 32)),
-		"id_token": signJWT(p.t, signer, map[string]any{
-			"iss":       p.issuer(),
-			"sub":       p.user.Subject,
-			"aud":       audience,
-			"iat":       now.Unix(),
-			"auth_time": now.Unix(),
-			"exp":       now.Add(5 * time.Minute).Unix(),
-			"email":     p.user.Email,
-			"name":      p.user.Name,
-		}),
+		"id_token":      signJWT(p.t, signer, claims),
+	})
+}
+
+// userinfo returns the profile of the user the access token was issued for.
+func (p *fakeIdP) userinfo(w http.ResponseWriter, r *http.Request) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || !p.accessTokens[token] {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token"})
+		return
+	}
+	if p.userinfoStatus != 0 {
+		writeJSON(w, p.userinfoStatus, map[string]string{"error": "temporarily_unavailable"})
+		return
+	}
+	subject := p.user.Subject
+	if p.userinfoSubject != "" {
+		subject = p.userinfoSubject
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sub":            subject,
+		"email":          p.user.Email,
+		"email_verified": true,
+		"name":           p.user.Name,
 	})
 }
 

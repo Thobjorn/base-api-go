@@ -3,6 +3,7 @@ package auth_test
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +47,66 @@ func TestLoginOpensASessionForTheSignedInUser(t *testing.T) {
 	}
 	if who != h.idp.user {
 		t.Errorf("/auth/me = %+v, want %+v", who, h.idp.user)
+	}
+}
+
+// The ID token proves who signed in; the profile comes from userinfo, the
+// reference source, even when the provider also copies it into the ID token.
+func TestProfileComesFromUserinfoRatherThanTheIDToken(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) {
+		p.idTokenProfile = &identity{Email: "former@example.com", Name: "Former Name"}
+	})
+
+	h.login(t)
+
+	if _, who := h.me(t); who != h.idp.user {
+		t.Errorf("/auth/me = %+v, want the userinfo profile %+v", who, h.idp.user)
+	}
+}
+
+// A userinfo answer about another user (mix-up, compromised endpoint) must
+// never give that user's profile to this session.
+func TestUserinfoAboutAnotherUserRefusesTheLogin(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) { p.userinfoSubject = "user-2" })
+
+	landed := h.login(t)
+
+	assertNoLogin(t, h, landed)
+}
+
+// A session never exists with a partial profile: without userinfo, no login.
+func TestLoginFailsWhenUserinfoIsUnavailable(t *testing.T) {
+	h := newHarness(t)
+	h.idp.set(func(p *fakeIdP) { p.userinfoStatus = http.StatusServiceUnavailable })
+
+	landed := h.login(t)
+
+	assertNoLogin(t, h, landed)
+	if !strings.Contains(h.logs.String(), "userinfo") {
+		t.Error("the userinfo failure was not logged")
+	}
+}
+
+// assertNoLogin checks that a login attempt left nothing behind: error page,
+// no cookie, no stored session, no audit event.
+func assertNoLogin(t *testing.T, h *harness, landed *url.URL) {
+	t.Helper()
+	if !landedWithError(landed) {
+		t.Errorf("landed on %s, want auth_error=1", landed)
+	}
+	if h.sessionCookie() != nil {
+		t.Error("a session cookie was set")
+	}
+	if n := h.store.count(); n != 0 {
+		t.Errorf("%d session(s) stored, want 0", n)
+	}
+	if events := h.audit.events(); len(events) != 0 {
+		t.Errorf("got %d audit event(s), want 0: %+v", len(events), events)
+	}
+	if status, _ := h.me(t); status != http.StatusUnauthorized {
+		t.Errorf("GET /auth/me = %d, want 401", status)
 	}
 }
 
