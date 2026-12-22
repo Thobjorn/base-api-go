@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strings"
@@ -27,7 +28,16 @@ type Config struct {
 	HTTP     HTTP     `envPrefix:"HTTP_"`
 	Database Database `envPrefix:"DATABASE_"`
 	Auth     Auth     `envPrefix:"AUTH_"`
+	Audit    Audit    `envPrefix:"AUDIT_"`
 	Log      Log      `envPrefix:"LOG_"`
+}
+
+// Audit groups the audit trail settings.
+type Audit struct {
+	// Enabled records audit events (auth.login, auth.logout...) for the
+	// immutable audit trail. Off by default: it needs a message broker and
+	// object storage.
+	Enabled bool `env:"ENABLED" envDefault:"false"`
 }
 
 // HTTP groups the HTTP server settings.
@@ -43,6 +53,35 @@ type HTTP struct {
 	// Empty = CORS disabled (frontend served on the same origin).
 	// * = any origin, development only.
 	CORSAllowedOrigins []string `env:"CORS_ALLOWED_ORIGINS" envSeparator:","`
+	// Proxies (ingress, load balancer) allowed to give the client address
+	// through X-Forwarded-For, comma-separated networks or addresses.
+	// Empty = the header is ignored, the connection address is the client.
+	TrustedProxiesRaw []string `env:"TRUSTED_PROXIES" envSeparator:","`
+}
+
+// TrustedProxies returns the trusted proxies as networks (an address is a
+// single-address network). Invalid entries are refused by Load.
+func (h HTTP) TrustedProxies() []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(h.TrustedProxiesRaw))
+	for _, raw := range h.TrustedProxiesRaw {
+		if p, err := parseProxy(raw); err == nil {
+			prefixes = append(prefixes, p)
+		}
+	}
+	return prefixes
+}
+
+func parseProxy(raw string) (netip.Prefix, error) {
+	raw = strings.TrimSpace(raw)
+	if strings.Contains(raw, "/") {
+		p, err := netip.ParsePrefix(raw)
+		return p.Masked(), err
+	}
+	ip, err := netip.ParseAddr(raw)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	return netip.PrefixFrom(ip, ip.BitLen()), nil
 }
 
 // Database groups the PostgreSQL settings.
@@ -215,6 +254,11 @@ func (c Config) validate() error {
 		}
 	}
 	errs = append(errs, c.Auth.distinctKeys()...)
+	for _, raw := range c.HTTP.TrustedProxiesRaw {
+		if _, err := parseProxy(raw); err != nil {
+			errs = append(errs, fmt.Errorf("HTTP_TRUSTED_PROXIES must contain networks or addresses like 10.0.0.0/8, got %q", raw))
+		}
+	}
 	for _, o := range c.HTTP.CORSAllowedOrigins {
 		if err := c.checkOrigin(o); err != nil {
 			errs = append(errs, fmt.Errorf("HTTP_CORS_ALLOWED_ORIGINS %w", err))

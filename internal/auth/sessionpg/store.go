@@ -17,14 +17,15 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
+	"api/internal/audit"
 	"api/internal/auth"
+	"api/internal/platform/postgres"
 )
 
 // Store persists sessions in the auth_sessions table.
 type Store struct {
-	db   *pgxpool.Pool
+	db   postgres.DB
 	aead cipher.AEAD
 }
 
@@ -35,7 +36,7 @@ var _ auth.SessionStore = (*Store)(nil)
 const keySize = 32
 
 // New builds the store. key must be 32 bytes (AES-256).
-func New(db *pgxpool.Pool, key []byte) (*Store, error) {
+func New(db postgres.DB, key []byte) (*Store, error) {
 	if len(key) != keySize {
 		return nil, fmt.Errorf("sessionpg: key must be %d bytes (AES-256), got %d", keySize, len(key))
 	}
@@ -48,6 +49,21 @@ func New(db *pgxpool.Pool, key []byte) (*Store, error) {
 		return nil, fmt.Errorf("sessionpg: %w", err)
 	}
 	return &Store{db: db, aead: aead}, nil
+}
+
+// WithDB returns the store working in db, typically a transaction.
+func (s *Store) WithDB(db postgres.DB) *Store {
+	return &Store{db: db, aead: s.aead}
+}
+
+// Transaction returns the auth.Transaction of this store: one PostgreSQL
+// transaction started on db, with the store and the audit log bound to it.
+func (s *Store) Transaction(db postgres.Beginner, log audit.Log) auth.Transaction {
+	return func(ctx context.Context, fn func(auth.SessionStore, auth.AuditLog) error) error {
+		return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
+			return fn(s.WithDB(tx), log.WithDB(tx))
+		})
+	}
 }
 
 func (s *Store) Create(ctx context.Context, sess auth.Session) (string, error) {

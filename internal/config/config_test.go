@@ -14,7 +14,7 @@ import (
 )
 
 // configPrefixes are the prefixes of every variable read by config.Load.
-var configPrefixes = []string{"APP_", "HTTP_", "DATABASE_", "AUTH_", "LOG_"}
+var configPrefixes = []string{"APP_", "HTTP_", "DATABASE_", "AUTH_", "LOG_", "AUDIT_"}
 
 // secrets are the variables holding a secret.
 var secrets = []string{
@@ -383,4 +383,59 @@ func TestLocalFrontendOriginIsAllowedInDevelopment(t *testing.T) {
 	t.Setenv("HTTP_CORS_ALLOWED_ORIGINS", "http://localhost:5173")
 
 	mustLoad(t)
+}
+
+// --- Audit and client IP ---------------------------------------------------
+
+func TestAuditIsOffByDefault(t *testing.T) {
+	production(t)
+
+	if mustLoad(t).Audit.Enabled {
+		t.Error("audit is enabled by default, want it opt-in")
+	}
+}
+
+func TestAuditCanBeEnabled(t *testing.T) {
+	production(t)
+	t.Setenv("AUDIT_ENABLED", "true")
+
+	if !mustLoad(t).Audit.Enabled {
+		t.Error("AUDIT_ENABLED=true did not enable the audit")
+	}
+}
+
+func TestNoProxyIsTrustedByDefault(t *testing.T) {
+	production(t)
+
+	if proxies := mustLoad(t).HTTP.TrustedProxies(); len(proxies) != 0 {
+		t.Errorf("trusted proxies = %v, want none", proxies)
+	}
+}
+
+func TestTrustedProxiesAcceptNetworksAndAddresses(t *testing.T) {
+	production(t)
+	t.Setenv("HTTP_TRUSTED_PROXIES", "10.0.0.0/8, 192.0.2.10,2001:db8::/32")
+
+	got := mustLoad(t).HTTP.TrustedProxies()
+
+	want := []string{"10.0.0.0/8", "192.0.2.10/32", "2001:db8::/32"}
+	if len(got) != len(want) {
+		t.Fatalf("trusted proxies = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			t.Errorf("trusted proxy %d = %s, want %s", i, got[i], want[i])
+		}
+	}
+}
+
+func TestInvalidTrustedProxiesAreRejected(t *testing.T) {
+	for _, value := range []string{"10.0.0.0/33", "not-an-ip", "10.0.0.1:8080", "*"} {
+		t.Run(value, func(t *testing.T) {
+			production(t)
+			t.Setenv("HTTP_TRUSTED_PROXIES", value)
+
+			mustFail(t, "HTTP_TRUSTED_PROXIES")
+		})
+	}
 }

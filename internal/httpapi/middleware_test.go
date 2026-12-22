@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"regexp"
 	"strings"
 	"testing"
@@ -71,6 +72,14 @@ type apiOption func(*httpapi.Deps)
 
 func withOrigins(origins ...string) apiOption {
 	return func(d *httpapi.Deps) { d.CORSAllowedOrigins = origins }
+}
+
+func withTrustedProxies(prefixes ...string) apiOption {
+	return func(d *httpapi.Deps) {
+		for _, p := range prefixes {
+			d.TrustedProxies = append(d.TrustedProxies, netip.MustParsePrefix(p))
+		}
+	}
 }
 
 func withDatabase(db httpapi.Pinger) apiOption {
@@ -428,5 +437,71 @@ func TestReadinessReportsTheDatabaseWithoutDetails(t *testing.T) {
 	}
 	if !strings.Contains(down.logs.String(), "10.0.0.12") {
 		t.Error("the database error was not logged for investigation")
+	}
+}
+
+// --- Client IP -----------------------------------------------------------------
+
+// clientIPLogged sends a request from remoteAddr with the given
+// X-Forwarded-For and returns the client IP recorded in the access log.
+func clientIPLogged(t *testing.T, a *api, remoteAddr, forwardedFor string) string {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.RemoteAddr = remoteAddr
+	if forwardedFor != "" {
+		req.Header.Set("X-Forwarded-For", forwardedFor)
+	}
+	a.do(req)
+	entries := a.accessLogs(t)
+	if len(entries) != 1 {
+		t.Fatalf("got %d access log entries, want 1", len(entries))
+	}
+	ip, _ := entries[0]["client_ip"].(string)
+	return ip
+}
+
+func TestForwardedForIsIgnoredWithoutTrustedProxies(t *testing.T) {
+	a := newAPI()
+
+	// Anyone can send this header: without trusted proxies it proves nothing.
+	if ip := clientIPLogged(t, a, "198.51.100.7:51000", "203.0.113.9"); ip != "198.51.100.7" {
+		t.Errorf("client IP = %q, want the connection address 198.51.100.7", ip)
+	}
+}
+
+func TestClientIPComesFromTrustedProxies(t *testing.T) {
+	a := newAPI(withTrustedProxies("10.0.0.0/8"))
+
+	// The ingress (10.1.2.3) adds the address it received the request from.
+	if ip := clientIPLogged(t, a, "10.1.2.3:443", "198.51.100.7"); ip != "198.51.100.7" {
+		t.Errorf("client IP = %q, want 198.51.100.7", ip)
+	}
+}
+
+func TestClientIPWalksBackThroughEveryTrustedProxy(t *testing.T) {
+	a := newAPI(withTrustedProxies("10.0.0.0/8", "192.0.2.0/24"))
+
+	// Load balancer (192.0.2.10) -> ingress (10.1.2.3) -> API.
+	if ip := clientIPLogged(t, a, "10.1.2.3:443", "198.51.100.7, 192.0.2.10"); ip != "198.51.100.7" {
+		t.Errorf("client IP = %q, want 198.51.100.7", ip)
+	}
+}
+
+func TestForgedForwardedForBehindATrustedProxyIsIgnored(t *testing.T) {
+	a := newAPI(withTrustedProxies("10.0.0.0/8"))
+
+	// The client sent "X-Forwarded-For: 203.0.113.9" itself; the ingress
+	// appended the real address. Only the hop the ingress saw counts.
+	if ip := clientIPLogged(t, a, "10.1.2.3:443", "203.0.113.9, 198.51.100.7"); ip != "198.51.100.7" {
+		t.Errorf("client IP = %q, want 198.51.100.7", ip)
+	}
+}
+
+func TestRequestFromAnUntrustedAddressKeepsItsOwnAddress(t *testing.T) {
+	a := newAPI(withTrustedProxies("10.0.0.0/8"))
+
+	// A client reaching the API directly cannot choose its IP.
+	if ip := clientIPLogged(t, a, "203.0.113.50:40000", "198.51.100.7"); ip != "203.0.113.50" {
+		t.Errorf("client IP = %q, want 203.0.113.50", ip)
 	}
 }
