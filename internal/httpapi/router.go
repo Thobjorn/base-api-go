@@ -7,6 +7,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -42,6 +43,9 @@ type Deps struct {
 	DB                 Pinger
 	MaxBodyBytes       int64
 	CORSAllowedOrigins []string
+	// TrustedProxies are the proxies (ingress, load balancer) whose
+	// X-Forwarded-For header gives the client address. None by default.
+	TrustedProxies []netip.Prefix
 }
 
 // NewRouter assembles the probes, authentication, Connect services and the
@@ -91,6 +95,7 @@ func NewRouter(d Deps) http.Handler {
 	// otherwise r.Pattern set by the mux would not be visible in the logs.
 	return chain(mux,
 		requestID,
+		clientIP(d.TrustedProxies),
 		accessLog(d.Logger),
 		recoverer(d.Logger),
 		securityHeaders,

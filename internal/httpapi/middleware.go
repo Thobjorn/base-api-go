@@ -1,12 +1,12 @@
 package httpapi
 
 import (
-	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -14,6 +14,8 @@ import (
 	"time"
 
 	connectcors "connectrpc.com/cors"
+
+	"api/internal/platform/requestinfo"
 )
 
 type Middleware func(http.Handler) http.Handler
@@ -27,16 +29,7 @@ func chain(h http.Handler, mws ...Middleware) http.Handler {
 
 const requestIDHeader = "X-Request-ID"
 
-type ctxKey int
-
-const requestIDKey ctxKey = iota
-
 var validRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
-
-func RequestIDFromContext(ctx context.Context) string {
-	id, _ := ctx.Value(requestIDKey).(string)
-	return id
-}
 
 func requestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -45,8 +38,70 @@ func requestID(next http.Handler) http.Handler {
 			id = newRequestID()
 		}
 		w.Header().Set(requestIDHeader, id)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
+		next.ServeHTTP(w, r.WithContext(requestinfo.WithRequestID(r.Context(), id)))
 	})
+}
+
+// clientIP puts the client address in the context. X-Forwarded-For can be
+// written by anyone, so it is only read when the connection comes from a
+// trusted proxy. It is then walked from the right, skipping trusted proxies:
+// the first other address is the one the outermost trusted proxy received
+// the request from. Anything left of it was written by the client.
+func clientIP(trusted []netip.Prefix) Middleware {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := resolveClientIP(r, trusted)
+			next.ServeHTTP(w, r.WithContext(requestinfo.WithClientIP(r.Context(), ip)))
+		})
+	}
+}
+
+func resolveClientIP(r *http.Request, trusted []netip.Prefix) netip.Addr {
+	ip := remoteIP(r.RemoteAddr)
+	if !isTrusted(ip, trusted) {
+		return ip
+	}
+	var hops []string
+	for _, v := range r.Header.Values("X-Forwarded-For") {
+		hops = append(hops, strings.Split(v, ",")...)
+	}
+	for i := len(hops) - 1; i >= 0; i-- {
+		hop, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			return ip // malformed hop: keep the last address vouched for
+		}
+		hop = hop.Unmap()
+		if !isTrusted(hop, trusted) {
+			return hop
+		}
+		ip = hop
+	}
+	return ip
+}
+
+func remoteIP(remoteAddr string) netip.Addr {
+	if ap, err := netip.ParseAddrPort(remoteAddr); err == nil {
+		return ap.Addr().Unmap()
+	}
+	ip, _ := netip.ParseAddr(remoteAddr)
+	return ip.Unmap()
+}
+
+func isTrusted(ip netip.Addr, trusted []netip.Prefix) bool {
+	for _, p := range trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// addrString renders an address for logs: "" when unknown.
+func addrString(ip netip.Addr) string {
+	if !ip.IsValid() {
+		return ""
+	}
+	return ip.String()
 }
 
 func newRequestID() string {
@@ -113,7 +168,8 @@ func accessLog(logger *slog.Logger) Middleware {
 				slog.Int("status", status),
 				slog.Int("bytes", rec.bytes),
 				slog.Duration("duration", time.Since(start)),
-				slog.String("request_id", RequestIDFromContext(r.Context())),
+				slog.String("request_id", requestinfo.RequestID(r.Context())),
+				slog.String("client_ip", addrString(requestinfo.ClientIP(r.Context()))),
 			)
 		})
 	}

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 
 	"api/internal/apperr"
+	"api/internal/platform/requestinfo"
 )
 
 // ErrorInterceptor translates the errors of Connect services: handlers return
@@ -33,7 +34,7 @@ func ErrorInterceptor(logger *slog.Logger) connect.ServerInterceptor {
 					slog.String("procedure", spec.Procedure),
 					slog.String("panic", fmt.Sprint(rv)),
 					slog.String("stack", string(debug.Stack())),
-					slog.String("request_id", RequestIDFromContext(ctx)),
+					slog.String("request_id", requestinfo.RequestID(ctx)),
 				)
 				err = connect.NewError(connect.CodeInternal, "internal error")
 			}()
@@ -79,7 +80,7 @@ func toConnectError(ctx context.Context, logger *slog.Logger, spec connect.Spec,
 	logger.ErrorContext(ctx, "request failed",
 		slog.String("procedure", spec.Procedure),
 		slog.Any("error", err),
-		slog.String("request_id", RequestIDFromContext(ctx)),
+		slog.String("request_id", requestinfo.RequestID(ctx)),
 	)
 	return connect.NewError(connect.CodeInternal, "internal error").WithCause(err)
 }
