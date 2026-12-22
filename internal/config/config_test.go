@@ -14,11 +14,12 @@ import (
 )
 
 // configPrefixes are the prefixes of every variable read by config.Load.
-var configPrefixes = []string{"APP_", "HTTP_", "DATABASE_", "AUTH_", "LOG_", "AUDIT_"}
+var configPrefixes = []string{"APP_", "HTTP_", "DATABASE_", "AUTH_", "LOG_", "AUDIT_", "MESSAGING_"}
 
 // secrets are the variables holding a secret.
 var secrets = []string{
 	"DATABASE_URL",
+	"MESSAGING_URL",
 	"AUTH_CLIENT_SECRET",
 	"AUTH_COOKIE_HASH_KEY",
 	"AUTH_COOKIE_ENCRYPT_KEY",
@@ -62,6 +63,7 @@ func production(t *testing.T) {
 		"AUTH_SESSION_ENCRYPT_KEY": newKey(t),
 		"AUTH_POST_LOGIN_URL":      "https://app.example.com/",
 		"AUTH_POST_LOGOUT_URL":     "https://app.example.com/goodbye",
+		"MESSAGING_URL":            "amqps://api:broker-password@broker.internal:5671/api",
 	}
 	for name, value := range vars {
 		t.Setenv(name, value)
@@ -436,6 +438,67 @@ func TestInvalidTrustedProxiesAreRejected(t *testing.T) {
 			t.Setenv("HTTP_TRUSTED_PROXIES", value)
 
 			mustFail(t, "HTTP_TRUSTED_PROXIES")
+		})
+	}
+}
+
+// --- Messaging ---------------------------------------------------------------
+
+func TestMessagingIsOffWithoutABroker(t *testing.T) {
+	production(t)
+	unset(t, "MESSAGING_URL")
+
+	if cfg := mustLoad(t); cfg.Messaging.Enabled() {
+		t.Error("messaging is enabled without MESSAGING_URL")
+	}
+}
+
+func TestMessagingDefaultsToTheEventsExchange(t *testing.T) {
+	production(t)
+
+	cfg := mustLoad(t)
+
+	if !cfg.Messaging.Enabled() || cfg.Messaging.Exchange != "events" {
+		t.Errorf("messaging = enabled %v, exchange %q; want enabled on events", cfg.Messaging.Enabled(), cfg.Messaging.Exchange)
+	}
+}
+
+func TestAuditNeedsABroker(t *testing.T) {
+	production(t)
+	unset(t, "MESSAGING_URL")
+	t.Setenv("AUDIT_ENABLED", "true")
+
+	mustFail(t, "AUDIT_ENABLED", "MESSAGING_URL")
+}
+
+func TestBrokerConnectionMustBeEncryptedOutsideDevelopment(t *testing.T) {
+	production(t)
+	t.Setenv("MESSAGING_URL", "amqp://api:broker-password@broker.internal:5672/api")
+
+	msg := mustFail(t, "MESSAGING_URL")
+
+	if strings.Contains(msg, "broker-password") {
+		t.Errorf("error %q reveals the broker password", msg)
+	}
+}
+
+func TestPlainBrokerConnectionIsAllowedInDevelopment(t *testing.T) {
+	production(t)
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("MESSAGING_URL", "amqp://guest:guest@localhost:5672/")
+
+	mustLoad(t)
+}
+
+func TestInvalidBrokerURLIsRejectedWithoutRevealingIt(t *testing.T) {
+	for _, value := range []string{"broker.internal:5671", "https://api:broker-password@broker.internal", "amqps://api:broker-password@/vhost"} {
+		t.Run(value, func(t *testing.T) {
+			production(t)
+			t.Setenv("MESSAGING_URL", value)
+
+			if msg := mustFail(t, "MESSAGING_URL"); strings.Contains(msg, "broker-password") {
+				t.Errorf("error %q reveals the broker password", msg)
+			}
 		})
 	}
 }

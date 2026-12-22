@@ -37,7 +37,7 @@ jobs:
     name: Integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Throwaway database, only reachable from this job.
+    # Throwaway database and broker, only reachable from this job.
     services:
       postgres:
         image: postgres:18
@@ -52,8 +52,20 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      rabbitmq:
+        image: rabbitmq:4
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 5s
+          --health-timeout 10s
+          --health-retries 20
     env:
       TEST_DATABASE_URL: postgres://test:test@localhost:5432/test?sslmode=disable
+      # The official image allows the guest user from outside the container
+      # (loopback_users.guest = false); a test-only broker, never exposed.
+      TEST_AMQP_URL: amqp://guest:guest@localhost:5672/
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
