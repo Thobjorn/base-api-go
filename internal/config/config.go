@@ -24,13 +24,27 @@ const EnvDevelopment = "development"
 type Config struct {
 	// development, staging, production or dev-<name>. Every value but
 	// development gets the production rules.
-	Env      string   `env:"APP_ENV" envDefault:"development"`
-	HTTP     HTTP     `envPrefix:"HTTP_"`
-	Database Database `envPrefix:"DATABASE_"`
-	Auth     Auth     `envPrefix:"AUTH_"`
-	Audit    Audit    `envPrefix:"AUDIT_"`
-	Log      Log      `envPrefix:"LOG_"`
+	Env       string    `env:"APP_ENV" envDefault:"development"`
+	HTTP      HTTP      `envPrefix:"HTTP_"`
+	Database  Database  `envPrefix:"DATABASE_"`
+	Auth      Auth      `envPrefix:"AUTH_"`
+	Audit     Audit     `envPrefix:"AUDIT_"`
+	Messaging Messaging `envPrefix:"MESSAGING_"`
+	Log       Log       `envPrefix:"LOG_"`
 }
+
+// Messaging groups the message broker (RabbitMQ) settings.
+type Messaging struct {
+	// URL of the broker, amqps://user:password@host:5671/vhost (amqp://
+	// allowed in development). Empty = no broker: the outbox relay does not
+	// run. Removed from the environment once read.
+	URL string `env:"URL,unset"`
+	// Exchange is the topic exchange messages are published to.
+	Exchange string `env:"EXCHANGE" envDefault:"events"`
+}
+
+// Enabled reports whether a broker is configured.
+func (m Messaging) Enabled() bool { return m.URL != "" }
 
 // Audit groups the audit trail settings.
 type Audit struct {
@@ -254,6 +268,7 @@ func (c Config) validate() error {
 		}
 	}
 	errs = append(errs, c.Auth.distinctKeys()...)
+	errs = append(errs, c.messagingErrors()...)
 	for _, raw := range c.HTTP.TrustedProxiesRaw {
 		if _, err := parseProxy(raw); err != nil {
 			errs = append(errs, fmt.Errorf("HTTP_TRUSTED_PROXIES must contain networks or addresses like 10.0.0.0/8, got %q", raw))
@@ -275,6 +290,33 @@ func (c Config) checkURL(raw string) error {
 	}
 	if u.Scheme != "https" && !c.IsDevelopment() {
 		return fmt.Errorf("must use https outside APP_ENV=%s, got %q", EnvDevelopment, raw)
+	}
+	return nil
+}
+
+// messagingErrors checks the broker settings and the services needing it.
+func (c Config) messagingErrors() []error {
+	var errs []error
+	if c.Audit.Enabled && !c.Messaging.Enabled() {
+		errs = append(errs, errors.New("AUDIT_ENABLED requires MESSAGING_URL: audit events are delivered through the message broker"))
+	}
+	if c.Messaging.Enabled() {
+		if err := c.checkBrokerURL(c.Messaging.URL); err != nil {
+			errs = append(errs, fmt.Errorf("MESSAGING_URL %w", err))
+		}
+	}
+	return errs
+}
+
+// checkBrokerURL requires an amqps:// URL with a host, amqp:// being allowed
+// in development. The URL holds a password: it never appears in errors.
+func (c Config) checkBrokerURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Hostname() == "" || (u.Scheme != "amqps" && u.Scheme != "amqp") {
+		return errors.New("must be a broker URL like amqps://user:password@host:5671/vhost")
+	}
+	if u.Scheme != "amqps" && !c.IsDevelopment() {
+		return fmt.Errorf("must use amqps (TLS) outside APP_ENV=%s", EnvDevelopment)
 	}
 	return nil
 }
