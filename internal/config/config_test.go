@@ -502,3 +502,32 @@ func TestInvalidBrokerURLIsRejectedWithoutRevealingIt(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceNameIdentifiesTheService(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value, want string
+	}{
+		"empty":         {value: "", want: "api"},
+		"set":           {value: "billing-2", want: "billing-2"},
+		"several words": {value: "billing.eu"},
+		"wildcard":      {value: "#"},
+		"uppercase":     {value: "Billing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			production(t)
+			t.Setenv("SERVICE_NAME", tc.value)
+
+			cfg, err := config.Load()
+
+			if tc.want == "" {
+				if err == nil || !strings.Contains(err.Error(), "SERVICE_NAME") {
+					t.Errorf("Load = %v, want an error about SERVICE_NAME", err)
+				}
+				return
+			}
+			if err != nil || cfg.ServiceName != tc.want {
+				t.Errorf("service name = %q (err %v), want %q", cfg.ServiceName, err, tc.want)
+			}
+		})
+	}
+}

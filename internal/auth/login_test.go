@@ -458,6 +458,42 @@ func TestLoginIsAudited(t *testing.T) {
 	}
 }
 
+// userAgent sends ua with every request of a browser.
+type userAgent struct {
+	ua   string
+	next http.RoundTripper
+}
+
+func (u userAgent) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("User-Agent", u.ua)
+	return u.next.RoundTrip(r)
+}
+
+func TestLoginEventRecordsTheDevice(t *testing.T) {
+	for name, tc := range map[string]struct{ sent, want string }{
+		"browser":       {sent: "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0", want: "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0"},
+		"too long":      {sent: strings.Repeat("a", 5000), want: strings.Repeat("a", 512)},
+		"cut character": {sent: strings.Repeat("a", 511) + "\u00e9", want: strings.Repeat("a", 511)},
+		"invalid bytes": {sent: "curl\xff/8", want: "curl/8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.browser.Transport = userAgent{ua: tc.sent, next: h.browser.Transport}
+
+			h.login(t)
+
+			events := h.audit.events()
+			if len(events) != 1 {
+				t.Fatalf("got %d audit events, want 1", len(events))
+			}
+			if got := events[0].UserAgent; got != tc.want {
+				t.Errorf("user agent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLoginFailsWhenItCannotBeAudited(t *testing.T) {
 	h := newHarness(t)
 	h.audit.setDown(true)
@@ -495,6 +531,9 @@ func TestLogoutIsAudited(t *testing.T) {
 	events := h.audit.events()
 	if len(events) != 2 || events[1].Type != "auth.logout" || events[1].ActorID != h.idp.user.Subject {
 		t.Errorf("audit events = %+v, want auth.login then auth.logout by %q", events, h.idp.user.Subject)
+	}
+	if ua := events[len(events)-1].UserAgent; ua != "" {
+		t.Errorf("logout user agent = %q, want none: the login already has it", ua)
 	}
 }
 

@@ -118,7 +118,21 @@ func TestQueuesSurviveTheLossOfABrokerNode(t *testing.T) {
 	}
 
 	ch := amqptest.Channel(t)
-	_, err := ch.QueueDeclare(queue, true, false, false, false, amqp.Table{amqp.QueueTypeArg: amqp.QueueTypeQuorum})
+	_, err := ch.QueueDeclare(messaging.DeadQueue(queue), true, false, false, false, amqp.Table{
+		amqp.QueueTypeArg:  amqp.QueueTypeQuorum,
+		"x-delivery-limit": 1_000_000,
+	})
+	if err != nil {
+		t.Errorf("queue %s is not a quorum queue: %v", messaging.DeadQueue(queue), err)
+	}
+	// Same check on the queue itself, with the rest of its declaration.
+	_, err = ch.QueueDeclare(queue, true, false, false, false, amqp.Table{
+		amqp.QueueTypeArg:           amqp.QueueTypeQuorum,
+		"x-dead-letter-exchange":    "",
+		"x-dead-letter-routing-key": messaging.DeadQueue(queue),
+		"x-dead-letter-strategy":    "at-least-once",
+		"x-overflow":                "reject-publish",
+	})
 	if err != nil {
 		t.Errorf("queue %s is not a quorum queue: %v", queue, err)
 	}

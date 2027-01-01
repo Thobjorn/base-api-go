@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"api/internal/audit"
@@ -26,6 +27,23 @@ type AuditLog interface {
 // database transaction: what fn writes is committed together, or nothing is.
 // A login never exists without its session nor without its audit event.
 type Transaction func(ctx context.Context, fn func(sessions SessionStore, log AuditLog) error) error
+
+// maxUserAgent bounds what a client can write in the immutable audit trail.
+// Browsers send far less.
+const maxUserAgent = 512
+
+// newLoginEvent also records the device: the other events of the session
+// come from the same one.
+func newLoginEvent(r *http.Request, actorID string) audit.Event {
+	e := newEvent(r, EventLogin, actorID)
+	ua := r.UserAgent()
+	if len(ua) > maxUserAgent {
+		ua = ua[:maxUserAgent]
+	}
+	// The client can send any byte, and the cut can split a character.
+	e.UserAgent = strings.ToValidUTF8(ua, "")
+	return e
+}
 
 func newEvent(r *http.Request, typ, actorID string) audit.Event {
 	ctx := r.Context()

@@ -143,7 +143,7 @@ func (a *Authenticator) onTokens(w http.ResponseWriter, r *http.Request, tokens 
 		if id, err = sessions.Create(r.Context(), s); err != nil {
 			return fmt.Errorf("create session: %w", err)
 		}
-		if err := log.Record(r.Context(), newEvent(r, EventLogin, s.Actor.ID)); err != nil {
+		if err := log.Record(r.Context(), newLoginEvent(r, s.Actor.ID)); err != nil {
 			return fmt.Errorf("audit login: %w", err)
 		}
 		return nil

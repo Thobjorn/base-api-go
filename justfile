@@ -2,6 +2,21 @@
 # The postgres build tag compiles in the PostgreSQL driver.
 migrate := "go run -tags postgres github.com/golang-migrate/migrate/v4/cmd/migrate"
 
+# Run the API and the audit listener together. Ctrl+C stops both.
+[group('dev')]
+[parallel]
+dev: api audit-listener
+
+# Run the API.
+[group('dev')]
+api:
+	go run ./cmd/api
+
+# Run the audit listener.
+[group('dev')]
+audit-listener:
+	go run ./cmd/audit-listener
+
 # Recipes start with @ so that just does not echo the command: the database
 # URL contains the password and would end up in terminal and CI logs.
 

@@ -18,7 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"api/internal/audit"
+	"api/internal/audit/auditlog"
 	"api/internal/auth"
 	"api/internal/platform/postgres"
 )
@@ -58,7 +58,7 @@ func (s *Store) WithDB(db postgres.DB) *Store {
 
 // Transaction returns the auth.Transaction of this store: one PostgreSQL
 // transaction started on db, with the store and the audit log bound to it.
-func (s *Store) Transaction(db postgres.Beginner, log audit.Log) auth.Transaction {
+func (s *Store) Transaction(db postgres.Beginner, log auditlog.Log) auth.Transaction {
 	return func(ctx context.Context, fn func(auth.SessionStore, auth.AuditLog) error) error {
 		return pgx.BeginFunc(ctx, db, func(tx pgx.Tx) error {
 			return fn(s.WithDB(tx), log.WithDB(tx))
