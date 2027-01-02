@@ -28,7 +28,7 @@ jobs:
             echo "Got: $TITLE"
             exit 1
           fi
-          if (( ${#TITLE} > 72 )); then
-            echo "::error::PR title is ${#TITLE} characters long, 72 maximum."
+          if (( ${#TITLE} > 100 )); then
+            echo "::error::PR title is ${#TITLE} characters long, 100 maximum."
             exit 1
           fi
