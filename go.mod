@@ -15,7 +15,7 @@ require (
 	github.com/rabbitmq/amqp091-go v1.17.0
 	github.com/zitadel/oidc/v3 v3.56.0
 	golang.org/x/sync v0.25.0
-	google.golang.org/genproto/googleapis/rpc v0.0.0-20261208174415-ec42e8b014cb
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20261221170044-6871568f69e5
 	google.golang.org/protobuf v1.36.12
 )
 
