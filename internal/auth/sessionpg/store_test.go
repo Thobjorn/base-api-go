@@ -15,6 +15,7 @@ import (
 
 	"api/internal/actor"
 	"api/internal/audit"
+	"api/internal/audit/auditlog"
 	"api/internal/auth"
 	"api/internal/auth/sessionpg"
 	"api/internal/platform/outbox"
@@ -264,7 +265,7 @@ type failingLog struct{}
 var errAuditDown = errors.New("audit log unreachable")
 
 func (failingLog) Record(context.Context, audit.Event) error { return errAuditDown }
-func (f failingLog) WithDB(postgres.DB) audit.Log            { return f }
+func (f failingLog) WithDB(postgres.DB) auditlog.Log         { return f }
 
 func countRows(t *testing.T, db *pgxpool.Pool, table string) int {
 	t.Helper()
@@ -279,7 +280,7 @@ func TestSessionAndAuditEventAreCommittedTogether(t *testing.T) {
 	t.Parallel()
 	db := pgtest.Schema(t)
 	store := newStore(t, db, newKey(t))
-	transaction := store.Transaction(db, audit.NewOutboxLog(outbox.New(db)))
+	transaction := store.Transaction(db, auditlog.NewOutbox(outbox.New(db), "api"))
 
 	var id string
 	err := transaction(context.Background(), func(sessions auth.SessionStore, log auth.AuditLog) error {

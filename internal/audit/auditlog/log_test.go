@@ -1,6 +1,6 @@
 //go:build integration
 
-package audit_test
+package auditlog_test
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"api/internal/audit"
+	"api/internal/audit/auditlog"
 	"api/internal/platform/outbox"
 	"api/internal/platform/postgres/pgtest"
 )
@@ -23,10 +24,11 @@ func TestRecordedEventIsQueuedForTheAuditTrail(t *testing.T) {
 		ActorID:    "user-1",
 		IP:         "198.51.100.7",
 		RequestID:  "req-1",
+		UserAgent:  "Firefox/140.0",
 		Data:       map[string]string{"method": "oidc"},
 	}
 
-	if err := audit.NewOutboxLog(outbox.New(db)).Record(context.Background(), e); err != nil {
+	if err := auditlog.NewOutbox(outbox.New(db), "billing").WithDB(db).Record(context.Background(), e); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 
@@ -46,11 +48,14 @@ func TestRecordedEventIsQueuedForTheAuditTrail(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]any{
+		"version":     1,
+		"service":     "billing",
 		"type":        "auth.login",
 		"occurred_at": "2026-12-21T22:30:00Z",
 		"actor_id":    "user-1",
 		"ip":          "198.51.100.7",
 		"request_id":  "req-1",
+		"user_agent":  "Firefox/140.0",
 		"data":        map[string]any{"method": "oidc"},
 	}
 	for k, v := range want {
@@ -67,7 +72,7 @@ func TestDisabledAuditRecordsNothing(t *testing.T) {
 	t.Parallel()
 	db := pgtest.Schema(t)
 
-	if err := audit.Discard.WithDB(db).Record(context.Background(), audit.Event{Type: "auth.login"}); err != nil {
+	if err := auditlog.Discard.WithDB(db).Record(context.Background(), audit.Event{Type: "auth.login"}); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
 

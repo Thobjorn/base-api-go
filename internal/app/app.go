@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"api/internal/audit"
+	"api/internal/audit/auditlog"
 	"api/internal/auth"
 	"api/internal/auth/sessionpg"
 	"api/internal/config"
@@ -77,9 +78,9 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 
 	// Audit trail: events go to the outbox in the transaction of the action
 	// they trace, or nowhere when the audit is disabled.
-	auditLog := audit.Discard
+	auditLog := auditlog.Discard
 	if cfg.Audit.Enabled {
-		auditLog = audit.NewOutboxLog(outbox.New(db))
+		auditLog = auditlog.NewOutbox(outbox.New(db), cfg.ServiceName)
 	}
 
 	// Inbound adapters (authentication, HTTP)
@@ -130,7 +131,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 func topology(cfg config.Config) messaging.Topology {
 	t := messaging.Topology{Exchange: cfg.Messaging.Exchange}
 	if cfg.Audit.Enabled {
-		t.Queues = append(t.Queues, messaging.Queue{Name: audit.Queue, Bindings: []string{audit.Topic}})
+		t.Queues = append(t.Queues, audit.ServiceQueues(cfg.ServiceName)...)
 	}
 	return t
 }

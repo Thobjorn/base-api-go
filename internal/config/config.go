@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,8 +21,15 @@ import (
 // environment where plain HTTP and insecure cookies are allowed.
 const EnvDevelopment = "development"
 
-// Config is the complete application configuration.
+// serviceName also is a word of a topic: no dot, which separates words, nor
+// * and #, which match several of them.
+var serviceName = regexp.MustCompile(`^[a-z0-9-]{1,50}$`)
+
+// Config is the complete configuration of the API.
 type Config struct {
+	// ServiceName identifies this service in the logs, the audit trail and
+	// the broker: two services of a project never share it.
+	ServiceName string `env:"SERVICE_NAME" envDefault:"api"`
 	// development, staging, production or dev-<name>. Every value but
 	// development gets the production rules.
 	Env       string    `env:"APP_ENV" envDefault:"development"`
@@ -172,11 +180,18 @@ type Log struct {
 	Format string     `env:"FORMAT" envDefault:"json"` // json | text
 }
 
-// Load reads and validates the configuration.
+func (l Log) check() error {
+	if l.Format != "json" && l.Format != "text" {
+		return fmt.Errorf("LOG_FORMAT must be json or text, got %q", l.Format)
+	}
+	return nil
+}
+
+// Load reads and validates the configuration of the API.
 func Load() (Config, error) {
 	cfg, err := env.ParseAs[Config]()
 	if err != nil {
-		return Config{}, fmt.Errorf("config: %w", nameVariables(err))
+		return Config{}, fmt.Errorf("config: %w", nameVariables(err, reflect.TypeFor[Config]()))
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -187,15 +202,15 @@ func Load() (Config, error) {
 // IsDevelopment reports whether the production rules are relaxed.
 func (c Config) IsDevelopment() bool { return c.Env == EnvDevelopment }
 
-// nameVariables rewrites the parse errors of the env library, which name the
-// Go field (ReadTimeout), so that they name the variable to fix
+// nameVariables rewrites the errors of parsing t by the env library, which
+// name the Go field (ReadTimeout), so that they name the variable to fix
 // (HTTP_READ_TIMEOUT). The other errors already name it.
-func nameVariables(err error) error {
+func nameVariables(err error, t reflect.Type) error {
 	var agg env.AggregateError
 	if !errors.As(err, &agg) {
 		return err
 	}
-	keys := envKeys(reflect.TypeFor[Config](), "")
+	keys := envKeys(t, "")
 	errs := make([]error, 0, len(agg.Errors))
 	for _, e := range agg.Errors {
 		var pe env.ParseError
@@ -236,8 +251,11 @@ func addKey(keys map[string]string, field, key string) {
 
 func (c Config) validate() error {
 	var errs []error
-	if c.Log.Format != "json" && c.Log.Format != "text" {
-		errs = append(errs, fmt.Errorf("LOG_FORMAT must be json or text, got %q", c.Log.Format))
+	if !serviceName.MatchString(c.ServiceName) {
+		errs = append(errs, fmt.Errorf("SERVICE_NAME must be 1 to 50 lowercase letters, digits or hyphens, got %q", c.ServiceName))
+	}
+	if err := c.Log.check(); err != nil {
+		errs = append(errs, err)
 	}
 	if c.Database.MinConns > c.Database.MaxConns {
 		errs = append(errs, errors.New("DATABASE_MIN_CONNS must be <= DATABASE_MAX_CONNS"))

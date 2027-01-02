@@ -14,6 +14,8 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"api/internal/platform/messaging"
 )
 
 // EnvURL is the environment variable holding the test broker URL.
@@ -76,13 +78,25 @@ func Get(t testing.TB, ch *amqp.Channel, queue string) amqp.Delivery {
 	}
 }
 
-// Delete removes the exchange and queues at the end of the test.
+// Count returns how many messages of queue are ready for delivery.
+func Count(t testing.TB, ch *amqp.Channel, queue string) int {
+	t.Helper()
+	q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("inspect %s: %v", queue, err)
+	}
+	return q.Messages
+}
+
+// Delete removes the exchange, the queues and their dead-letter queues at the
+// end of the test.
 func Delete(t testing.TB, exchange string, queues ...string) {
 	t.Helper()
 	t.Cleanup(func() {
 		ch := Channel(t)
 		for _, q := range queues {
 			_, _ = ch.QueueDelete(q, false, false, false)
+			_, _ = ch.QueueDelete(messaging.DeadQueue(q), false, false, false)
 		}
 		_ = ch.ExchangeDelete(exchange, false, false)
 	})

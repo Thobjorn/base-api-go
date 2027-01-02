@@ -37,7 +37,7 @@ jobs:
     name: Integration tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Throwaway database and broker, only reachable from this job.
+    # Throwaway database, broker and S3 server, only reachable from this job.
     services:
       postgres:
         image: postgres:18
@@ -61,11 +61,32 @@ jobs:
           --health-interval 5s
           --health-timeout 10s
           --health-retries 20
+      # S3 server with Object Lock and conditional writes.
+      s3:
+        image: ghcr.io/versity/versitygw:v1.12.0
+        env:
+          VGW_BACKEND: posix
+          VGW_BACKEND_ARG: /data
+          VGW_VERSIONING_DIR: /versions
+          VGW_HEALTH: /health
+          ROOT_ACCESS_KEY: test-access
+          ROOT_SECRET_KEY: test-secret
+        volumes:
+          - /data
+          - /versions
+        ports:
+          - 7070:7070
+        options: >-
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:7070/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       TEST_DATABASE_URL: postgres://test:test@localhost:5432/test?sslmode=disable
       # The official image allows the guest user from outside the container
       # (loopback_users.guest = false); a test-only broker, never exposed.
       TEST_AMQP_URL: amqp://guest:guest@localhost:5672/
+      TEST_S3_URL: http://test-access:test-secret@localhost:7070
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

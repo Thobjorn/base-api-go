@@ -5,16 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"sync"
-	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 )
-
-// dialTimeout bounds a connection attempt: an unreachable broker must not
-// hold the relay until its run times out.
-const dialTimeout = 5 * time.Second
 
 // Publisher publishes messages and waits for the broker confirmation. It
 // connects on first use and reconnects after a lost connection, declaring
@@ -47,10 +41,16 @@ func (p *Publisher) Publish(ctx context.Context, m Message) error {
 	if err := p.connect(ctx); err != nil {
 		return err
 	}
-	confirm, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, p.topology.Exchange, m.Topic,
+	return p.send(ctx, p.topology.Exchange, m.Topic, m, nil)
+}
+
+// send publishes m on the open channel and waits for its confirmation.
+func (p *Publisher) send(ctx context.Context, exchange, key string, m Message, headers amqp.Table) error {
+	confirm, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, exchange, key,
 		true,  // mandatory: an unroutable message comes back instead of being dropped
 		false, // immediate (unsupported by RabbitMQ)
 		amqp.Publishing{
+			Headers:      headers,
 			MessageId:    m.ID,
 			Timestamp:    m.OccurredAt,
 			ContentType:  "application/json",
@@ -109,27 +109,13 @@ func (p *Publisher) connect(ctx context.Context) error {
 	}
 	p.reset()
 
-	conn, err := amqp.DialConfig(p.url, amqp.Config{
-		Dial: func(network, addr string) (net.Conn, error) {
-			d := net.Dialer{Timeout: dialTimeout}
-			return d.DialContext(ctx, network, addr)
-		},
-	})
+	conn, ch, err := open(ctx, p.url, p.topology)
 	if err != nil {
-		return fmt.Errorf("messaging: connect: %w", err)
-	}
-	ch, err := conn.Channel()
-	if err != nil {
-		_ = conn.Close()
-		return fmt.Errorf("messaging: open channel: %w", err)
+		return err
 	}
 	if err := ch.Confirm(false); err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("messaging: enable confirmations: %w", err)
-	}
-	if err := declare(ch, p.topology); err != nil {
-		_ = conn.Close()
-		return err
 	}
 	// Buffered: the client blocks its reader while a return is not taken.
 	returns := ch.NotifyReturn(make(chan amqp.Return, 16))
@@ -144,26 +130,4 @@ func (p *Publisher) reset() {
 		_ = p.conn.Close()
 	}
 	p.conn, p.ch, p.returns = nil, nil, nil
-}
-
-// declare creates the exchange and the queues if they do not exist. Every
-// instance declares the same topology: declaring is idempotent.
-func declare(ch *amqp.Channel, t Topology) error {
-	if err := ch.ExchangeDeclare(t.Exchange, amqp.ExchangeTopic, true, false, false, false, nil); err != nil {
-		return fmt.Errorf("messaging: declare exchange %s: %w", t.Exchange, err)
-	}
-	for _, q := range t.Queues {
-		// Quorum queues are replicated and durable: the queue type RabbitMQ
-		// recommends for data that must not be lost.
-		args := amqp.Table{amqp.QueueTypeArg: amqp.QueueTypeQuorum}
-		if _, err := ch.QueueDeclare(q.Name, true, false, false, false, args); err != nil {
-			return fmt.Errorf("messaging: declare queue %s: %w", q.Name, err)
-		}
-		for _, topic := range q.Bindings {
-			if err := ch.QueueBind(q.Name, topic, t.Exchange, false, nil); err != nil {
-				return fmt.Errorf("messaging: bind %s to %s: %w", q.Name, topic, err)
-			}
-		}
-	}
-	return nil
 }

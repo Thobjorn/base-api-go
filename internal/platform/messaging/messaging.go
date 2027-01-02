@@ -30,14 +30,22 @@ type Topology struct {
 	Queues   []Queue
 }
 
-// Queue is a durable queue of a consuming service.
+// Queue is a durable queue of a consuming service. The messages its consumer
+// rejects are kept in a second queue, DeadQueue(Name).
 type Queue struct {
 	Name string
 	// Bindings are the topics routed to the queue.
 	Bindings []string
 }
 
+// DeadQueue is the queue holding the messages rejected from queue, until
+// ReplayDead gives them another chance.
+func DeadQueue(queue string) string { return queue + ".dead" }
+
 var (
+	// ErrRejected is returned by a Handler for a message that will never be
+	// accepted, e.g. one it cannot read: retrying would not help.
+	ErrRejected = errors.New("messaging: message rejected")
 	// ErrUnroutable means no queue is bound to the message topic: the
 	// broker dropped it. The message must stay in the outbox.
 	ErrUnroutable = errors.New("messaging: no queue bound to the topic")
