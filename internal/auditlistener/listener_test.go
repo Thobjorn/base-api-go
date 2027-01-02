@@ -120,7 +120,12 @@ func TestEventSetAsideIsArchivedAfterARestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- auditlistener.New(cfg, slog.New(slog.DiscardHandler)).Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Run = %v, want a clean stop", err)
+		}
+	})
 
 	amqptest.Get(t, amqptest.Channel(t), audit.DeliveredQueue("api"))
 	if got := s3test.Read(t, bucket, auditlistener.ObjectKey(id)); got != archived(id, "api") {
