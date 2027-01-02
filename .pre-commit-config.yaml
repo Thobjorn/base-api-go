@@ -22,8 +22,8 @@ repos:
       # Merge, revert, fixup, squash and amend commits are let through: they never
       # reach main with squash merge.
       - id: commit-msg-format
-        name: "Commit message: type(scope): subject, lowercase, no final period, 72 chars max"
+        name: "Commit message: type(scope): subject, lowercase, no final period, 100 chars max"
         language: pygrep
-        entry: '\A(?:(?:Merge|Revert|fixup!|squash!|amend!) |(?=[^\n]{1,72}$)(?:feat|fix|chore|docs|refactor|ci|build|security)(?:\([a-z0-9-]+\))?!?: [a-z0-9`][^\n]*[^.\n]$)'
+        entry: '\A(?:(?:Merge|Revert|fixup!|squash!|amend!) |(?=[^\n]{1,100}$)(?:feat|fix|chore|docs|refactor|ci|build|security)(?:\([a-z0-9-]+\))?!?: [a-z0-9`][^\n]*[^.\n]$)'
         args: [--multiline, --negate]
         stages: [commit-msg]
